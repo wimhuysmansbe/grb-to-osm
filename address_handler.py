@@ -5,12 +5,12 @@ import numpy as np
 from shapely.geometry import Polygon, MultiPolygon, box
 from shapely.ops import unary_union
 import re
-import gc
+#import gc
 
 # Normalisatiehelper voor huisnummers
-def normaliseer_hn(hn):
-    if not hn: return ""
-    return re.sub(r'[^a-z0-9]', '', str(hn).lower())
+#def normaliseer_hn(hn):
+#    if not hn: return ""
+#    return re.sub(r'[^a-z0-9]', '', str(hn).lower())
 
 def vul_gaten_van_polygoon(geom):
     if geom is None or geom.is_empty:
@@ -137,22 +137,11 @@ def koppel_adressen(gdf_poly, sub_addr, gdf_wsm, existing_osm_addresses=None, im
     # -------------------------------------------------------------------------
     intersect_join = gpd.sjoin(proj_addr, proj_poly, how='inner', predicate='intersects')
 
-    # --- DEBUG PRINT VOOR STRIJDAMSTRAAT 8 ---
-    if not intersect_join.empty:
-        mask_strijdam = intersect_join['addr:street'].astype(str).str.contains('Strijdamstraat', case=False, na=False) & \
-                        intersect_join['addr:housenumber'].astype(str).str.contains('8', na=False)
-        if mask_strijdam.any():
-            print("--- DEBUG STRIJDAMSTRAAT 8 IN INTERSECT JOIN ---")
-            for _, match_row in intersect_join[mask_strijdam].iterrows():
-                print(f"Gevonden! Straat: {match_row.get('addr:street')} | Nr: {match_row.get('addr:housenumber')} | Unit/Bus: {match_row.get('addr:unit', 'Geen')} | Polygoon OIDN: {match_row.get('OIDN')}")
-    # ------------------------------------------
     if not intersect_join.empty:
         intersect_join['poly_area_val'] = proj_poly.loc[intersect_join['orig_index'], 'poly_area'].values
         intersect_join = intersect_join.sort_values(by='poly_area_val', ascending=False)
 
-        # GEWIJZIGD: In plaats van .index.duplicated, ontdubbelen we op unieke adres-combinatie
-        # (straat, huisnummer, bus) zodat coidente punten (zoals bus 1 en hoofdadres) NIET worden gewist!
-        # Geef de index tijdelijk een expliciete naam, reset hem naar een kolom en ontdubbel veilig
+        # Behoud coïncidente punten (bv. hoofdadres en bus) door per (adres-index, polygoon) te ontdubbelen
         intersect_join.index.name = 'temp_addr_idx'
         intersect_join = intersect_join.reset_index()
         intersect_join = intersect_join.drop_duplicates(subset=['temp_addr_idx', 'orig_index'], keep='first').copy()
@@ -222,13 +211,16 @@ def koppel_adressen(gdf_poly, sub_addr, gdf_wsm, existing_osm_addresses=None, im
         gekoppeld['addr:unit'] = None
         return gekoppeld.drop(columns=['poly_area'], errors='ignore'), extra_address_nodes
 
-    # Adres-aggregatie per gebouw met behoud van addr:unit
-    combined_join['temp_addr_idx'] = combined_join.index.astype(str)  # <--- DIRECT HIER TOEVOEGEN
+    # Adres-aggregatie per gebouw en straat (zonder unit/temp_addr_idx zodat reeksen ontstaan)
     combined_join['addr:street'] = combined_join['addr:street'].astype(str).str.strip()
     combined_join['addr:housenumber'] = combined_join['addr:housenumber'].astype(str).str.strip()
     if 'addr:unit' in combined_join.columns:
-        combined_join['addr:unit'] = combined_join['addr:unit'].astype(str).str.strip()
-        combined_join['addr:unit'] = combined_join['addr:unit'].replace(['nan', 'None', 'NAT'], '')
+        combined_join['addr:unit'] = (
+            combined_join['addr:unit']
+            .astype(str)
+            .str.strip()
+            .replace(['nan', 'None', 'NAT'], '')
+        )
     else:
         combined_join['addr:unit'] = ''
 
@@ -245,150 +237,94 @@ def koppel_adressen(gdf_poly, sub_addr, gdf_wsm, existing_osm_addresses=None, im
         gekoppeld['addr:unit'] = None
         return gekoppeld.drop(columns=['poly_area'], errors='ignore'), extra_address_nodes
 
-    # Groepeer per orig_index, straat, unit ÉN temp_addr_idx zodat coidente punten gescheiden blijven
     df_street_agg = (
-        filtered_join.groupby(['orig_index', 'addr:street', 'addr:unit', 'temp_addr_idx'])['addr:housenumber']
+        filtered_join.groupby(['orig_index', 'addr:street'])['addr:housenumber']
         .unique()
         .reset_index()
     )
-
     df_street_agg['formatted_hn'] = df_street_agg['addr:housenumber'].apply(formatteer_huisnummers)
     df_street_agg['num_count'] = df_street_agg['addr:housenumber'].apply(len)
-    df_street_agg = df_street_agg.sort_values(by=['orig_index', 'num_count', 'addr:street', 'addr:unit'], ascending=[True, False, True, True])
-
+    df_street_agg = df_street_agg.sort_values(by=['orig_index', 'num_count', 'addr:street'], ascending=[True, False, True])
 
     def maak_osm_adres_tags(group):
         res = {}
         group_sorted = group.sort_values(by='num_count', ascending=False).reset_index(drop=True)
         for i, row in group_sorted.iterrows():
-            idx = i + 1
             street = str(row['addr:street']).strip()
             hn = str(row['formatted_hn']).strip()
-            unit = str(row['addr:unit']).strip()
-
-            if idx == 1:
+            if i == 0:
                 res['addr:street'] = street
                 res['addr:housenumber'] = hn
-                if unit and unit.lower() != 'nan' and unit != '':
-                    res['addr:unit'] = unit
             else:
-                res[f'addr:{idx}:street'] = street
-                res[f'addr:{idx}:housenumber'] = hn
-                if unit and unit.lower() != 'nan' and unit != '':
-                    res[f'addr:{idx}:unit'] = unit
+                prefix = f'addr:{i + 1}'
+                res[f'{prefix}:street'] = street
+                res[f'{prefix}:housenumber'] = hn
         return pd.Series(res)
 
     df_addr_agg = df_street_agg.groupby('orig_index').apply(maak_osm_adres_tags)
     if isinstance(df_addr_agg, pd.DataFrame):
         gekoppeld = proj_poly.join(df_addr_agg, on='orig_index')
     else:
-        df_addr_wide = df_addr_agg.unstack() if isinstance(df_addr_agg.index, pd.MultiIndex) else pd.DataFrame(df_addr_agg.tolist(), index=df_addr_agg.index)
+        df_addr_wide = (
+            df_addr_agg.unstack()
+            if isinstance(df_addr_agg.index, pd.MultiIndex)
+            else pd.DataFrame(df_addr_agg.tolist(), index=df_addr_agg.index)
+        )
         gekoppeld = proj_poly.join(df_addr_wide, on='orig_index')
 
-    # Zorg dat addr:unit minimaal als kolom bestaat in gekoppeld
     if 'addr:unit' not in gekoppeld.columns:
         gekoppeld['addr:unit'] = None
 
-    # Bereken afstand tot weg voor tie-breaking
     if gdf_wsm is not None and not gdf_wsm.empty:
         wgm_union = gdf_wsm.geometry.union_all()
         gekoppeld['dist_to_street'] = gekoppeld.geometry.distance(wgm_union)
     else:
         gekoppeld['dist_to_street'] = 0.0
 
-    # -------------------------------------------------------------------------
-    # SLIMME INTEGRATIE MET EXISTING_OSM_ADDRESSES & BASISTOEKENNING
-    # -------------------------------------------------------------------------
     gekoppeld = gekoppeld.sort_values(
         by=['poly_area', 'dist_to_street', 'orig_index'],
         ascending=[False, True, True]
     )
 
-    osm_gebouw_adressen = set()
-    osm_area_adressen = set()
-    osm_gebouw_geoms = {}
-
-    if isinstance(existing_osm_addresses, list):
-        existing_osm_addresses = gpd.GeoDataFrame(existing_osm_addresses)
-
-    if existing_osm_addresses is not None and hasattr(existing_osm_addresses, 'empty') and not existing_osm_addresses.empty:
-        for _, osm_row in existing_osm_addresses.iterrows():
-            s = str(osm_row.get('addr:street', '')).strip().lower()
-            h = str(osm_row.get('addr:housenumber', '')).strip().lower()
-            u = str(osm_row.get('addr:unit', '')).strip().lower()
-            o_type = str(osm_row.get('osm_type', 'building')).strip().lower()
-            if s and h and s != 'nan' and h != 'nan':
-                key = (s, h, u if u != 'nan' else '')
-                if o_type == 'area':
-                    osm_area_adressen.add(key)
-                else:
-                    osm_gebouw_adressen.add(key)
-                    if key not in osm_gebouw_geoms:
-                        osm_gebouw_geoms[key] = []
-                    osm_gebouw_geoms[key].append(osm_row.geometry)
-
     # -------------------------------------------------------------------------
-    # SLIMME INTEGRATIE: Groeperen per gebouw (OIDN) met behoud van alle bussen
+    # Bundelen per OIDN met behoud van addr:n:* en eventuele unit-tags
     # -------------------------------------------------------------------------
     unieke_gebouwen_lijst = []
-
-    heeft_adres = gekoppeld['addr:street'].notna() & gekoppeld['addr:housenumber'].notna() & (gekoppeld['addr:street'].astype(str).str.strip() != '')
+    heeft_adres = (
+        gekoppeld['addr:street'].notna()
+        & gekoppeld['addr:housenumber'].notna()
+        & (gekoppeld['addr:street'].astype(str).str.strip() != '')
+    )
     gdf_met_adres = gekoppeld[heeft_adres].copy()
     gdf_zonder_adres = gekoppeld[~heeft_adres].copy()
 
     for _, row in gdf_zonder_adres.iterrows():
         unieke_gebouwen_lijst.append(row)
 
-    def normaliseer_tekst(val):
-        if pd.isna(val) or not val: return ""
-        return str(val).strip().lower()
+    for _, group in gdf_met_adres.groupby('OIDN'):
+        groep_rows = list(group.iterrows())
+        base_row = groep_rows[0][1].copy()
 
-    gdf_met_adres['s_clean'] = gdf_met_adres['addr:street'].apply(normaliseer_tekst)
-    gdf_met_adres['h_clean'] = gdf_met_adres['addr:housenumber'].apply(normaliseer_hn)
-    gdf_met_adres['u_clean'] = gdf_met_adres['addr:unit'].apply(normaliseer_tekst) if 'addr:unit' in gdf_met_adres.columns else ""
+        for col in list(base_row.index):
+            if str(col).startswith('addr:'):
+                base_row[col] = None
 
-# Per uniek gebouw (OIDN) alle gekoppelde adres-rijen bundelen
-    print("CHECK VOORAF OIDN 1465088:", gdf_met_adres[gdf_met_adres['OIDN'] == 1465088][['s_clean', 'h_clean', 'u_clean']])
-    for oidn, group in gdf_met_adres.groupby('OIDN'):
-        geldige_groep_rows = []
-
-        for _, row in group.iterrows():
-            s_clean = row['s_clean']
-            h_clean = row['h_clean']
-            u_clean = row['u_clean']
-
-            #print(f"DEBUG TOEGEKEND: Straat: {s_clean} | Nr: {h_clean} | Bus: {u_clean} toegewezen aan polygoon OIDN: {oidn}")
-            geldige_groep_rows.append(row)
-
-        if geldige_groep_rows:
-            # Neem de eerste rij als basis
-            base_row = geldige_groep_rows[0].copy()
-
-            # Schoon oude addr:-kolommen op
-            for col in list(base_row.index):
-                if col.startswith('addr:'):
-                    base_row[col] = None
-
-            # Wijs alle adressen en bussen netjes toe aan hoofd- en nevenkolommen
-            for i, g_row in enumerate(geldige_groep_rows):
-                prefix = 'addr' if i == 0 else f'addr:{i+1}'
-                base_row[f'{prefix}:street'] = g_row.get('addr:street')
-                base_row[f'{prefix}:housenumber'] = g_row.get('addr:housenumber')
-
+        for i, (_, g_row) in enumerate(groep_rows):
+            if i == 0:
+                for col, val in g_row.items():
+                    if str(col).startswith('addr:') and pd.notna(val) and str(val).strip() != '':
+                        base_row[col] = val
+            else:
+                prefix = f'addr:{i + 1}'
+                if pd.notna(g_row.get('addr:street')):
+                    base_row[f'{prefix}:street'] = g_row.get('addr:street')
+                if pd.notna(g_row.get('addr:housenumber')):
+                    base_row[f'{prefix}:housenumber'] = g_row.get('addr:housenumber')
                 unit_val = g_row.get('addr:unit')
                 if pd.notna(unit_val) and str(unit_val).strip() != '':
                     base_row[f'{prefix}:unit'] = unit_val
 
-            unieke_gebouwen_lijst.append(base_row)
-        else:
-            row_copy = group.iloc[0].copy()
-            row_copy['addr:street'] = None
-            row_copy['addr:housenumber'] = None
-            row_copy['addr:unit'] = None
-            for col in list(row_copy.index):
-                if col.startswith('addr:'):
-                    row_copy[col] = None
-            unieke_gebouwen_lijst.append(row_copy)
+        unieke_gebouwen_lijst.append(base_row)
 
     if unieke_gebouwen_lijst:
         gekoppeld = gpd.GeoDataFrame(unieke_gebouwen_lijst, crs=gekoppeld.crs)
