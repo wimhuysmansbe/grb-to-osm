@@ -183,11 +183,42 @@ class OsmContext:
 
             polys_meta = []
             farmyard_polys = []
-            addr_geoms = []
+
+            # NIEUWE AANPAK: Verzamel adressen mét tags en type
+            addr_records = []
 
             for nid, tags in node_tags.items():
-                if 'addr:housenumber' in tags:
-                    addr_geoms.append(shape({"type": "Point", "coordinates": nodes[nid]}))
+                if 'addr:housenumber' in tags and 'addr:street' in tags:
+                    addr_records.append({
+                        'geometry': shape({"type": "Point", "coordinates": nodes[nid]}),
+                        'addr:street': tags.get('addr:street'),
+                        'addr:housenumber': tags.get('addr:housenumber'),
+                        'addr:unit': tags.get('addr:unit', ''), # <--- Meenemen!
+                        'osm_type': 'node'
+                    })
+
+            for wid, coords in ways.items():
+                wtags = way_tags.get(wid, {})
+                if 'addr:housenumber' in wtags and 'addr:street' in wtags:
+                    is_bldg = 'building' in wtags or any(k.startswith('building:part') for k in wtags)
+                    o_type = 'building' if is_bldg else 'area'
+
+                    geom = Polygon(coords) if (len(coords) >= 4 and coords[0] == coords[-1]) else shape({"type": "LineString", "coordinates": coords})
+
+                    addr_records.append({
+                        'geometry': geom,
+                        'addr:street': wtags.get('addr:street'),
+                        'addr:housenumber': wtags.get('addr:housenumber'),
+                        'addr:unit': wtags.get('addr:unit', ''), # <--- Meenemen!
+                        'osm_type': o_type
+                    })
+
+            if addr_records:
+                gdf_addr = gpd.GeoDataFrame(addr_records, crs="EPSG:4326").to_crs("EPSG:3812")
+                # Bewaar dit als een GeoDataFrame in plaats van een lijst van buffers
+                self.existing_addresses_buffered_3812 = gdf_addr
+            else:
+                self.existing_addresses_buffered_3812 = gpd.GeoDataFrame(columns=['geometry', 'addr:street', 'addr:housenumber', 'osm_type'], crs="EPSG:3812")
 
             for wid, coords in ways.items():
                 wtags = way_tags.get(wid, {})
@@ -196,11 +227,22 @@ class OsmContext:
                     if len(coords) >= 4 and coords[0] == coords[-1]:
                         farmyard_polys.append(Polygon(coords))
 
-                if 'addr:housenumber' in wtags:
+                # Vang hier de adressen op de ways netjes op in addr_records:
+                if 'addr:housenumber' in wtags and 'addr:street' in wtags:
+                    is_bldg = 'building' in wtags or any(k.startswith('building:part') for k in wtags)
+                    o_type = 'building' if is_bldg else 'area'
+
                     if len(coords) >= 4 and coords[0] == coords[-1]:
-                        addr_geoms.append(Polygon(coords))
+                        geom = Polygon(coords)
                     else:
-                        addr_geoms.append(shape({"type": "LineString", "coordinates": coords}))
+                        geom = shape({"type": "LineString", "coordinates": coords})
+
+                    addr_records.append({
+                        'geometry': geom,
+                        'addr:street': wtags.get('addr:street'),
+                        'addr:housenumber': wtags.get('addr:housenumber'),
+                        'osm_type': o_type
+                    })
 
                 is_building = 'building' in wtags or any(k.startswith('building:part') for k in wtags)
                 if is_building and len(coords) >= 4 and coords[0] == coords[-1]:
@@ -213,6 +255,7 @@ class OsmContext:
                         })
                     except Exception:
                         pass
+
 
             for rel_id, rel_timestamp, tags, members in relations:
                 if any(k.startswith('building') for k in tags):
@@ -249,10 +292,11 @@ class OsmContext:
             if farmyard_polys:
                 self.existing_farmyards_wgs84 = [g for g in gpd.GeoDataFrame(geometry=farmyard_polys, crs="EPSG:4326").geometry if g and not g.is_empty]
 
-            if addr_geoms:
-                gdf_addr = gpd.GeoDataFrame(geometry=addr_geoms, crs="EPSG:4326").to_crs("EPSG:3812")
-                self.existing_addresses_buffered_3812 = [g.buffer(5.0) for g in gdf_addr.geometry if g and not g.is_empty]
-
+            if addr_records:
+                gdf_addr = gpd.GeoDataFrame(addr_records, crs="EPSG:4326").to_crs("EPSG:3812")
+                self.existing_addresses_buffered_3812 = gdf_addr
+            else:
+                self.existing_addresses_buffered_3812 = gpd.GeoDataFrame(columns=['geometry', 'addr:street', 'addr:housenumber', 'osm_type'], crs="EPSG:3812")
             gc.collect()
 
         except Exception as e:
@@ -498,6 +542,8 @@ def verwerk_grb_data(grb_lagen, osm_ctx, config, args):
         if col in gdf_addr.columns: mapping_columns[col] = "addr:housenumber"
     for col in ["STRAATNM", "straatnaam", "Straatnaam"]:
         if col in gdf_addr.columns: mapping_columns[col] = "addr:street"
+    for col in ["BUSNR", "busnr", "BUS", "bus"]:
+        if col in gdf_addr.columns: mapping_columns[col] = "addr:unit"
 
     sub_addr = gdf_addr[[c for c in mapping_columns.keys()] + ['geometry']].rename(columns=mapping_columns)
 
@@ -591,8 +637,8 @@ def ken_osm_tags_toe(gdf_simplified, osm_ctx):
             continue
 
         date_val = str(props.get('VERSDATUM') or props.get('begindatum') or '')[:10]
-
         grb_laag_raw = str(props.get('grb_layer', 'Gbg')).strip()
+
         if grb_laag_raw.lower() == 'gba':
             prefix = 'Gba'
         elif grb_laag_raw.lower() == 'knw':
@@ -612,7 +658,6 @@ def ken_osm_tags_toe(gdf_simplified, osm_ctx):
 
         ref_val = f"{prefix}/{clean_id}" if clean_id is not None else None
 
-        # Controleer of er een huisnummer aanwezig is (check zowel dubbelepunt als underscore varianten)
         housenumber = props.get('addr:housenumber') or props.get('addr_housenumber')
         heeft_adres = bool(housenumber and str(housenumber).strip() and str(housenumber).lower() not in ["nan", "none"])
         in_farmyard = any(fy.intersects(geom_obj) for fy in osm_ctx.existing_farmyards_wgs84)
@@ -635,23 +680,43 @@ def ken_osm_tags_toe(gdf_simplified, osm_ctx):
             fixme_val = props.get('fixme')
             if fixme_val is not None and str(fixme_val).strip() != "" and str(fixme_val).lower() not in ["nan", "none"]:
                 new_props['fixme'] = str(fixme_val)
-                print(f"[DEBUG TAGGING] Adres succesvol toegevoegd: {key} = {val}")  # <-- Voeg dit toe
 
         else: # GBG
             new_props = {}
-            new_props['building'] = ('farm' if heeft_adres else 'farm_auxiliary') if in_farmyard else ('house' if heeft_adres else 'yes')
 
-            for key, val in props.items():
-                clean_key = key.replace('_', ':') if key.startswith('addr_') else key
-                if clean_key.startswith('addr:') and val is not None and str(val).strip() != "" and str(val).lower() not in ["nan", "none"]:
-                    new_props[clean_key] = str(val)
+            # Tel hoeveel bussen/units er aan dit gebouw gekoppeld zijn
+            aantal_units = sum(
+                1 for k, v in props.items()
+                if (re.match(r'^addr:(\d+:)?unit$', k) or k in ['addr:unit', 'addr_unit', 'busnr', 'bus'])
+                and v is not None and str(v).strip() != "" and str(v).lower() not in ["nan", "none"]
+            )
 
-            fixme_val = props.get('fixme')
-            if fixme_val is not None and str(fixme_val).strip() != "" and str(fixme_val).lower() not in ["nan", "none"]:
-                new_props['fixme'] = str(fixme_val)
+            if in_farmyard:
+                building_type = 'farm' if heeft_adres else 'farm_auxiliary'
+            elif aantal_units >= 4:
+                building_type = 'apartments'  # <--- HET APPARTEMENTEN-FILTER!
+            else:
+                building_type = 'house' if heeft_adres else 'yes'
 
-        if date_val: new_props['source:geometry:date'] = date_val
-        if ref_val: new_props['source:geometry:ref'] = ref_val
+            new_props['building'] = building_type
+
+        # Vangnet voor overige addr:* en addr_* velden
+        for key, val in props.items():
+            clean_key = key
+            if key.startswith('addr_'):
+                clean_key = key.replace('_', ':', 1).replace('_', ':')
+
+            if clean_key.startswith('addr:') and val is not None and str(val).strip() != "" and str(val).lower() not in ["nan", "none"]:
+                new_props[clean_key] = str(val).strip()
+
+        fixme_val = props.get('fixme')
+        if fixme_val is not None and str(fixme_val).strip() != "" and str(fixme_val).lower() not in ["nan", "none"]:
+            new_props['fixme'] = str(fixme_val)
+
+        if date_val:
+            new_props['source:geometry:date'] = date_val
+        if ref_val:
+            new_props['source:geometry:ref'] = ref_val
 
         features_out.append({
             "type": "Feature",
@@ -660,7 +725,6 @@ def ken_osm_tags_toe(gdf_simplified, osm_ctx):
         })
 
     return features_out
-
 
 # ==============================================================================
 # 5. EXPORT & JOSM INTEGRATIE
@@ -747,12 +811,17 @@ def exporteer_geojson(features_out, extra_address_nodes, osm_bestand):
         print(f"--> {len(extra_address_nodes)} extra samengevoegde adresnode(s) aangemaakt.")
         gdf_extra = gpd.GeoDataFrame(extra_address_nodes, crs="EPSG:3812").to_crs("EPSG:4326")
         for row in gdf_extra.itertuples():
-            geom = getattr(row, 'geometry')
+            geom = getattr(row, 'geometry', None)
             if geom and not geom.is_empty:
                 ext_props = {
                     "addr:street": getattr(row, 'addr_street', getattr(row, 'addr:street', '')),
                     "addr:housenumber": getattr(row, 'addr_housenumber', getattr(row, 'addr:housenumber', ''))
                 }
+                # OOK addr:unit meenemen voor extra nodes indien aanwezig:
+                unit_val = getattr(row, 'addr_unit', getattr(row, 'addr:unit', None))
+                if pd.notna(unit_val) and str(unit_val).strip() != '':
+                    ext_props["addr:unit"] = str(unit_val).strip()
+
                 fixme_val = getattr(row, 'fixme', None)
                 if pd.notna(fixme_val):
                     ext_props['fixme'] = fixme_val
@@ -763,6 +832,7 @@ def exporteer_geojson(features_out, extra_address_nodes, osm_bestand):
         props = feat.get("properties", {})
         geom_dict = feat.get("geometry")
 
+        # Zoek naar indices van multi-adressen (bijv. addr:1:street)
         n_indices = sorted([int(re.match(r'^addr:(\d+):street$', k).group(1))
                             for k in list(props.keys()) if re.match(r'^addr:(\d+):street$', k)])
 
@@ -777,9 +847,24 @@ def exporteer_geojson(features_out, extra_address_nodes, osm_bestand):
                 for idx, n in enumerate(n_indices):
                     s_key = f'addr:{n}:street'
                     h_key = f'addr:{n}:housenumber'
+                    u_key = f'addr:{n}:unit'
 
+                    street_val = props.get(s_key)
+                    housenumber_val = props.get(h_key)
+                    unit_val = props.get(u_key)
+
+                    # ALLEEN SKIPPEN ALS DIT SPECIFIEKE NEVENADRES EEN UNIT/BUS HEEFT
+                    if unit_val and str(unit_val).strip() != '' and str(unit_val).lower() not in ['nan', 'none']:
+                        # Verwijder deze unit-tags van het hoofdpand en skip de node-aanmaak
+                        props.pop(s_key, None)
+                        props.pop(h_key, None)
+                        props.pop(u_key, None)
+                        continue
+
+                    # Als er GEEN unit is, mogen we dit nevenadres WÉL gewoon afsplitsen!
                     street_val = props.pop(s_key, None)
                     housenumber_val = props.pop(h_key, None)
+                    props.pop(u_key, None)
 
                     if street_val and housenumber_val:
                         if total_extra == 1:
@@ -794,6 +879,7 @@ def exporteer_geojson(features_out, extra_address_nodes, osm_bestand):
                             "addr:street": str(street_val).strip(),
                             "addr:housenumber": str(housenumber_val).strip()
                         }
+
                         nieuwe_adres_nodes.append({
                             "type": "Feature",
                             "properties": node_props,
@@ -832,6 +918,36 @@ def open_in_josm(output_filepath):
     except Exception as e:
         print(f"Kon JOSM Remote Control niet bereiken: {e}", file=sys.stderr)
 
+def schrijf_geojson(features, output_filepath):
+    output_geojson = {
+        "type": "FeatureCollection",
+        "crs": {"type": "name", "properties": {"name": "urn:ogc:def:crs:OGC:1.3:CRS84"}},
+        "features": features,
+    }
+    with open(output_filepath, "w", encoding="utf-8") as f:
+        json.dump(output_geojson, f, ensure_ascii=False, indent=2)
+    return output_filepath
+
+def exporteer_raw_grb_geojson(grb_lagen, osm_bestand):
+    input_dir = os.path.dirname(osm_bestand) if os.path.dirname(osm_bestand) else "."
+    base_filename = os.path.splitext(os.path.basename(osm_bestand))[0]
+    paden = []
+
+    for laag_naam, gdf in grb_lagen.items():
+        if gdf is None or getattr(gdf, "empty", True):
+            continue
+
+        gdf_wgs84 = gdf.to_crs("EPSG:4326")
+        gdf_wgs84 = gdf_wgs84[gdf_wgs84.geometry.notna() & ~gdf_wgs84.geometry.is_empty]
+        if gdf_wgs84.empty:
+            continue
+
+        features = json.loads(gdf_wgs84.to_json()).get("features", [])
+        uitvoerpad = os.path.join(input_dir, f"{base_filename}_raw_{laag_naam}.geojson")
+        paden.append(schrijf_geojson(features, uitvoerpad))
+
+    return paden
+
 # ==============================================================================
 # 6. HOOFDPROGRAMMA (PIJPLIJN)
 # ==============================================================================
@@ -857,6 +973,7 @@ def main():
     config = laad_configuratie(args.config)
     osm_ctx = OsmContext(args.osm_bestand)
     grb_lagen = haal_alle_grb_lagen_op(osm_ctx.bbox_3812)
+    exporteer_raw_grb_geojson(grb_lagen, args.osm_bestand)
 
     duur = time.perf_counter() - t_stap
     log_timer(config, f"  -> 1. Extract (config, OSM context & GRB lagen ophalen) voltooid in {duur:.1f}s")

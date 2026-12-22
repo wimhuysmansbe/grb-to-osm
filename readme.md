@@ -1,3 +1,6 @@
+> [!WARNING]
+> **Momenteel niet volledig werkend (WIP):** De adresverwerking en de delete-detectie voor GBA-objecten bevatten momenteel bugs, en `<bounds>` is nog verplicht in het input-OSM-bestand. Gebruik de output voorlopig alleen na handmatige controle in JOSM.
+
 # GRB to OSM Building & Address Processor
 
 Een geautomatiseerde Python-tool voor het voorbereiden, filteren en koppelen van officiële Vlaamse **GRB-data** (Grootschalig Referentiebestand via Digitaal Vlaanderen) aan **OpenStreetMap (OSM)** data voor verdere verwerking in **JOSM**.

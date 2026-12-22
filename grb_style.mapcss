@@ -1,4 +1,4 @@
-/* Stijlt zowel normale gebouwen (gesloten ways) als multipolygonen */
+/* Stijlt  gebouwen */
 area[building] {
     color: #0066ff;
     fill-color: #0066ff;
@@ -34,10 +34,25 @@ way[building=roof] {
     width: 2.5;
 }
 
-/* Specifieke kleur toevoegen voor multipolygonen als je ze wilt onderscheiden */
+/* Specifieke kleur toevoegen voor multipolygonen */
 relation[type=multipolygon][building] {
     color: #ff6600;
     fill-color: #ff6600;
     fill-opacity: 0.2;
     width: 2;
+}
+/* Geef KNW's / kunstwerken (service, silo) roze */
+way[building=service],
+way[building=silo] {
+    color: #ff1493;       /* Diepste roze (DeepPink) rand */
+    fill-color: #ff69b4;  /* Zachtere roze vulling (HotPink) */
+    fill-opacity: 0.25;
+    width: 2.5;
+}
+/* Geef sub units een andere kleur */
+way[addr:unit]{
+    color: #66b2ff;       /* Diepste roze (DeepPink) rand */
+    fill-color: #ff69b4;  /* Zachtere roze vulling (HotPink) */
+    fill-opacity: 0.25;
+    width: 2.5;
 }
