@@ -1,7 +1,7 @@
 # Negeer GeoJSON en OSM werkbestanden
 *.geojson
 *.osm
-*.txt
+todo.txt
 *.log
 
 # Negeer Python cache en virtuele omgevingen
@@ -9,6 +9,7 @@ __pycache__/
 *.pyc
 .venv/
 venv/
+submap/
 
 # Negeer IDE / editor instellingen
 .vscode/
