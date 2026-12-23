@@ -107,7 +107,7 @@ def formatteer_huisnummers(huisnummers):
 
     return "; ".join(result_parts) if result_parts else "; ".join(map(str, huisnummers))
 
-def koppel_adressen(gdf_poly, sub_addr, gdf_wsm, existing_osm_addresses=None, import_loose_address_nodes=False):
+def koppel_adressen(gdf_poly, sub_addr, gdf_wsm, existing_osm_addresses=None):
     extra_address_nodes = []
 
     if sub_addr.empty or gdf_poly.empty:
@@ -332,4 +332,4 @@ def koppel_adressen(gdf_poly, sub_addr, gdf_wsm, existing_osm_addresses=None, im
     gekoppeld = gekoppeld.drop(columns=['poly_area', 'dist_to_street'], errors='ignore')
     gekoppeld = gekoppeld.sort_index()
 
-    return gekoppeld, extra_address_nodes
+    return gekoppeld

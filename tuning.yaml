@@ -8,12 +8,12 @@ filtering:
 
   # Drempelwaarde voor overlap (0.85 = 85%, 0.95 = 95%)
   # Bepaalt wanneer een GRB-gebouw als 'reeds aanwezig' in OSM wordt beschouwd
-  overlap_threshold: 0.95
+  overlap_threshold: 0.75
 
 addressing:
-  # Overgebleven losse adrespunten uit GRB toevoegen als losse knopen?
-  # Standaard: false
-  import_loose_address_nodes: false
+  # Uitgeschakeld: losse GRB-adresknopen vervuilen de hoofdimport
+  # Toekomstig: aparte diagnostische laag voor adresconflicten / ontbrekende adressen
+  export_address_debug_layer: false
 
 topology:
   # ===================================================================

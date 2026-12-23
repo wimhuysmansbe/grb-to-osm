@@ -16,10 +16,11 @@ import logging
 import re
 import yaml
 import math
-from shapely.geometry import shape, mapping, Polygon, Point, box, MultiPolygon, MultiLineString
+from shapely.geometry import shape, mapping, Polygon, Point, box, MultiPolygon, MultiLineString, LineString
 from shapely.ops import unary_union, polygonize, linemerge
 from shapely import set_precision
 from shapely.validation import make_valid
+from shapely.strtree import STRtree
 from pyproj import Transformer
 import topojson as tp
 from concurrent.futures import ThreadPoolExecutor
@@ -40,7 +41,7 @@ def laad_configuratie(config_pad="tuning.yaml"):
             'overlap_threshold': 0.95
         },
         'addressing': {
-            'import_loose_address_nodes': False
+            'export_address_debug_layer': False
         },
         'topology': {
             'tolerance_meters': 0.05,
@@ -106,6 +107,40 @@ def test_snap_naar_buren(gdf, snap_tolerance=0.01):
     gdf.geometry = geoms
     gdf['geometry'] = gdf['geometry'].buffer(0)
     return gdf
+
+def _rings_to_polygons(linestrings):
+    if not linestrings:
+        return []
+    merged = linemerge(linestrings)
+    polys = [p for p in polygonize(merged) if not p.is_empty and p.area > 0]
+    if polys:
+        return polys
+    # Fallback voor niet-gesloten of licht overlappende delen
+    out = []
+    for ls in linestrings:
+        if ls.is_ring and len(ls.coords) >= 4:
+            p = Polygon(ls)
+            if not p.is_empty and p.area > 0:
+                out.append(p)
+    return out
+
+def _safe_geom(geom):
+    if geom is None or geom.is_empty:
+        return None
+    if geom.is_valid:
+        return geom
+    fixed = make_valid(geom)
+    if fixed is None or fixed.is_empty:
+        return None
+    # make_valid kan GeometryCollection opleveren; hou vlakken over
+    if fixed.geom_type == 'GeometryCollection':
+        parts = [g for g in fixed.geoms if g.geom_type in ('Polygon', 'MultiPolygon') and not g.is_empty]
+        if not parts:
+            return None
+        fixed = unary_union(parts)
+    if fixed.geom_type not in ('Polygon', 'MultiPolygon'):
+        return None
+    return fixed
 
 # ==============================================================================
 # 2. EXTRACTIE & PARSING (OSM EN WFS)
@@ -183,8 +218,6 @@ class OsmContext:
 
             polys_meta = []
             farmyard_polys = []
-
-            # NIEUWE AANPAK: Verzamel adressen mét tags en type
             addr_records = []
 
             for nid, tags in node_tags.items():
@@ -193,32 +226,9 @@ class OsmContext:
                         'geometry': shape({"type": "Point", "coordinates": nodes[nid]}),
                         'addr:street': tags.get('addr:street'),
                         'addr:housenumber': tags.get('addr:housenumber'),
-                        'addr:unit': tags.get('addr:unit', ''), # <--- Meenemen!
+                        'addr:unit': tags.get('addr:unit', ''),
                         'osm_type': 'node'
                     })
-
-            for wid, coords in ways.items():
-                wtags = way_tags.get(wid, {})
-                if 'addr:housenumber' in wtags and 'addr:street' in wtags:
-                    is_bldg = 'building' in wtags or any(k.startswith('building:part') for k in wtags)
-                    o_type = 'building' if is_bldg else 'area'
-
-                    geom = Polygon(coords) if (len(coords) >= 4 and coords[0] == coords[-1]) else shape({"type": "LineString", "coordinates": coords})
-
-                    addr_records.append({
-                        'geometry': geom,
-                        'addr:street': wtags.get('addr:street'),
-                        'addr:housenumber': wtags.get('addr:housenumber'),
-                        'addr:unit': wtags.get('addr:unit', ''), # <--- Meenemen!
-                        'osm_type': o_type
-                    })
-
-            if addr_records:
-                gdf_addr = gpd.GeoDataFrame(addr_records, crs="EPSG:4326").to_crs("EPSG:3812")
-                # Bewaar dit als een GeoDataFrame in plaats van een lijst van buffers
-                self.existing_addresses_buffered_3812 = gdf_addr
-            else:
-                self.existing_addresses_buffered_3812 = gpd.GeoDataFrame(columns=['geometry', 'addr:street', 'addr:housenumber', 'osm_type'], crs="EPSG:3812")
 
             for wid, coords in ways.items():
                 wtags = way_tags.get(wid, {})
@@ -227,7 +237,6 @@ class OsmContext:
                     if len(coords) >= 4 and coords[0] == coords[-1]:
                         farmyard_polys.append(Polygon(coords))
 
-                # Vang hier de adressen op de ways netjes op in addr_records:
                 if 'addr:housenumber' in wtags and 'addr:street' in wtags:
                     is_bldg = 'building' in wtags or any(k.startswith('building:part') for k in wtags)
                     o_type = 'building' if is_bldg else 'area'
@@ -241,6 +250,7 @@ class OsmContext:
                         'geometry': geom,
                         'addr:street': wtags.get('addr:street'),
                         'addr:housenumber': wtags.get('addr:housenumber'),
+                        'addr:unit': wtags.get('addr:unit', ''),
                         'osm_type': o_type
                     })
 
@@ -251,57 +261,100 @@ class OsmContext:
                             'geometry': Polygon(coords),
                             'timestamp': way_meta.get(wid),
                             'osm_id': wid,
+                            'osm_type': 'way',
                             'tags': wtags
                         })
                     except Exception:
                         pass
 
-
             for rel_id, rel_timestamp, tags, members in relations:
                 if any(k.startswith('building') for k in tags):
-                    outer_linestrings = []
-                    for m_type, m_ref, _ in members:
+                    outer_ls, inner_ls = [], []
+                    for m_type, m_ref, m_role in members:
                         if m_type == 'way' and m_ref in ways:
-                            outer_linestrings.append(shape({"type": "LineString", "coordinates": ways[m_ref]}))
-                    if outer_linestrings:
-                        try:
-                            merged = linemerge(outer_linestrings)
-                            for p in polygonize(merged):
-                                if not p.is_empty:
-                                    polys_meta.append({
-                                        'geometry': p,
-                                        'timestamp': rel_timestamp,
-                                        'osm_id': rel_id,
-                                        'tags': tags
-                                    })
-                        except Exception:
-                            pass
+                            ls = LineString(ways[m_ref])
+                            if m_role == 'inner':
+                                inner_ls.append(ls)
+                            elif m_role in ('outer', ''):
+                                outer_ls.append(ls)
+
+                    outers = _rings_to_polygons(outer_ls)
+                    inners = _rings_to_polygons(inner_ls)
+
+                    if not outers:
+                        continue
+
+                    # Koppel elke inner-polygoon aan de outer waar hij (grotendeels) in valt
+                    holes_per_outer = [[] for _ in outers]
+                    for inner in inners:
+                        rep = inner.representative_point()
+                        best_idx = None
+                        for i, outer in enumerate(outers):
+                            if outer.contains(rep) or outer.covers(inner):
+                                best_idx = i
+                                break
+                        if best_idx is not None:
+                            holes_per_outer[best_idx].append(inner.exterior.coords)
+
+                    rel_polys = []
+                    for outer, holes in zip(outers, holes_per_outer):
+                        poly = Polygon(outer.exterior.coords, holes=holes) if holes else outer
+                        poly = _safe_geom(poly)
+                        if poly is not None:
+                            rel_polys.append(poly)
+
+                    if rel_polys:
+                        geom = rel_polys[0] if len(rel_polys) == 1 else unary_union(rel_polys)
+                        geom = _safe_geom(geom)
+                        if geom is not None:
+                            polys_meta.append({
+                                'geometry': geom,
+                                'timestamp': rel_timestamp,
+                                'osm_id': rel_id,
+                                'osm_type': 'relation',
+                                'tags': tags
+                            })
 
             if polys_meta:
                 gdf_osm = gpd.GeoDataFrame({
                     'timestamp': [item['timestamp'] for item in polys_meta],
                     'osm_id': [item['osm_id'] for item in polys_meta],
+                    'osm_type': [item['osm_type'] for item in polys_meta],
                     'tags': [item['tags'] for item in polys_meta]
                 }, geometry=[item['geometry'] for item in polys_meta], crs="EPSG:4326").to_crs("EPSG:3812")
 
                 self.existing_polys_3812 = [
-                    {'geom': row['geometry'], 'timestamp': row['timestamp'], 'osm_id': row['osm_id'], 'tags': row['tags']}
-                    for _, row in gdf_osm.iterrows() if row['geometry'] and not row['geometry'].is_empty
+                    {
+                        'geom': row['geometry'],
+                        'timestamp': row['timestamp'],
+                        'osm_id': row['osm_id'],
+                        'osm_type': row['osm_type'],
+                        'tags': row['tags']
+                    }
+                    for _, row in gdf_osm.iterrows()
+                    if row['geometry'] and not row['geometry'].is_empty
                 ]
 
             if farmyard_polys:
-                self.existing_farmyards_wgs84 = [g for g in gpd.GeoDataFrame(geometry=farmyard_polys, crs="EPSG:4326").geometry if g and not g.is_empty]
+                self.existing_farmyards_wgs84 = [
+                    g for g in gpd.GeoDataFrame(geometry=farmyard_polys, crs="EPSG:4326").geometry
+                    if g and not g.is_empty
+                ]
 
             if addr_records:
                 gdf_addr = gpd.GeoDataFrame(addr_records, crs="EPSG:4326").to_crs("EPSG:3812")
                 self.existing_addresses_buffered_3812 = gdf_addr
             else:
-                self.existing_addresses_buffered_3812 = gpd.GeoDataFrame(columns=['geometry', 'addr:street', 'addr:housenumber', 'osm_type'], crs="EPSG:3812")
+                self.existing_addresses_buffered_3812 = gpd.GeoDataFrame(
+                    columns=['geometry', 'addr:street', 'addr:housenumber', 'osm_type'],
+                    crs="EPSG:3812"
+                )
             gc.collect()
 
         except Exception as e:
             print(f"Fout bij het parsen van OSM-bestand {self.osm_pad}: {e}", file=sys.stderr)
             raise
+
 
 def haal_wfs_data_op(typename, bbox_3812):
     """Haalt GeoJSON data direct op in Lambert 2008 (EPSG:3812) via WFS."""
@@ -357,77 +410,60 @@ def haal_alle_grb_lagen_op(bbox_3812):
 # 3. TRANSFORMATIE & RUIMTELIJKE VERWERKING
 # ==============================================================================
 
-def filter_existing_gdf(gdf_grb, osm_polys_met_meta, threshold=0.95):
-    if not osm_polys_met_meta or gdf_grb.empty:
+def _safe_geom(geom):
+    if geom is None or geom.is_empty:
+        return None
+    return geom if geom.is_valid else make_valid(geom)
+
+def filter_existing_gdf(gdf_grb, existing_osm_polys, min_dekking=0.75):
+    if gdf_grb.empty or not existing_osm_polys:
         return gdf_grb
 
-    osm_gdf = gpd.GeoDataFrame([{'geometry': op['geom'], 'timestamp': op.get('timestamp')} for op in osm_polys_met_meta], crs="EPSG:3812")
+    osm_geoms = [
+        _safe_geom(item['geom'])
+        for item in existing_osm_polys
+        if item.get('geom') is not None
+    ]
+    valid_pairs = [(i, g) for i, g in enumerate(osm_geoms) if g is not None]
+    if not valid_pairs:
+        return gdf_grb
 
-    filtered_indices = []
-    osm_geoms = osm_gdf['geometry'].values
-    osm_timestamps = osm_gdf['timestamp'].values
+    osm_clean = [g for _, g in valid_pairs]
+    tree = STRtree(osm_clean)
 
-    grb_datums = pd.to_datetime(gdf_grb.get('VERSDATUM', gdf_grb.get('begindatum', pd.Series([None]*len(gdf_grb)))), errors='coerce')
-
-    for idx, row in enumerate(gdf_grb.itertuples()):
-        orig_idx = gdf_grb.index[idx]
-        geom = row.geometry
-        if not geom or geom.is_empty or geom.area == 0:
-            continue
-        grb_area = geom.area
-        grb_datum = grb_datums.iloc[idx]
-        if pd.notna(grb_datum) and hasattr(grb_datum, 'tzinfo') and grb_datum.tzinfo is not None:
-            grb_datum = grb_datum.tz_localize(None)
-
-        possible_matches = list(osm_gdf.sindex.intersection(geom.bounds))
-        if not possible_matches:
-            filtered_indices.append(orig_idx)
+    keep_mask = []
+    for grb_geom in gdf_grb.geometry:
+        g_grb = _safe_geom(grb_geom)
+        if g_grb is None or g_grb.area <= 0:
+            keep_mask.append(False)
             continue
 
-        relevant_osm = [
-            (osm_geoms[p], osm_timestamps[p])
-            for p in possible_matches
-            if osm_geoms[p].intersects(geom)
-        ]
-
-        if not relevant_osm:
-            filtered_indices.append(orig_idx)
+        cand_indices = tree.query(g_grb)
+        if len(cand_indices) == 0:
+            keep_mask.append(True)
             continue
 
-        best_diff, best_coverage_grb, beste_osm_datum, best_osm_area = float('inf'), 0.0, None, 0.0
-
-        for match_geom, match_ts in relevant_osm:
-            if match_geom.area == 0:
-                continue
-            intersection_area = geom.intersection(match_geom).area
-            coverage = intersection_area / grb_area
-            if coverage < threshold:
-                continue
-            diff = abs(match_geom.area - grb_area)
-            if diff < best_diff:
-                best_diff, best_osm_area, best_coverage_grb = diff, match_geom.area, coverage
-                if match_ts:
-                    dt = pd.to_datetime(match_ts, errors='coerce')
-                    beste_osm_datum = dt.tz_localize(None) if pd.notna(dt) and hasattr(dt, 'tzinfo') and dt.tzinfo is not None else dt
-
-        if best_coverage_grb == 0.0:
-            filtered_indices.append(orig_idx)
+        # Neem unie van overlappende OSM-vlakken (behoudt gaten als die in beide/één zitten)
+        candidates = [osm_clean[idx] for idx in cand_indices if osm_clean[idx].intersects(g_grb)]
+        if not candidates:
+            keep_mask.append(True)
             continue
 
-        is_nagenoeg_gelijk = (abs(grb_area - best_osm_area) / best_osm_area) < 0.02 if best_osm_area > 0 else False
+        osm_union = _safe_geom(unary_union(candidates))
+        if osm_union is None:
+            keep_mask.append(True)
+            continue
 
-        grb_is_recenter = False
-        if pd.notna(grb_datum) and pd.notna(beste_osm_datum):
-            grb_is_recenter = grb_datum > beste_osm_datum
+        inter = _safe_geom(g_grb.intersection(osm_union))
+        inter_area = inter.area if inter is not None else 0.0
+        dekking = inter_area / g_grb.area
 
-        if is_nagenoeg_gelijk:
-            if grb_is_recenter:
-                filtered_indices.append(orig_idx)
-        else:
-            if grb_is_recenter or pd.isna(beste_osm_datum) or pd.isna(grb_datum):
-                filtered_indices.append(orig_idx)
+        # Optioneel: extra vangnet voor gat-verschil (GRB vs OSM oppervlakte-afwijking)
+        # Als OSM dichtgepleisterd is, kan dekking hoog zijn terwijl netto oppervlakte afwijkt.
+        is_covered = dekking >= min_dekking
+        keep_mask.append(not is_covered)
 
-    return gdf_grb.loc[filtered_indices].copy()
+    return gdf_grb[keep_mask].copy()
 
 def verwerk_topologie_en_simplificatie(gekoppeld, bbox_wgs84, config):
     t_start = time.perf_counter()
@@ -552,13 +588,12 @@ def verwerk_grb_data(grb_lagen, osm_ctx, config, args):
     log_timer(config, f"    - Voorbereiding & filtering data: {time.perf_counter() - t_stap:.1f}s")
     t_stap = time.perf_counter()
 
-    import_losse_knopen = config.get('addressing', {}).get('import_loose_address_nodes', False)
-    gekoppeld, extra_address_nodes = koppel_adressen(
+    # TODO: aparte diagnostische laag voor adresconflicten / ontbrekende GRB-adressen
+    gekoppeld = koppel_adressen(
         gdf_poly=te_koppelen_objecten,
         sub_addr=sub_addr,
         gdf_wsm=gdf_wsm,
         existing_osm_addresses=osm_ctx.existing_addresses_buffered_3812,
-        import_loose_address_nodes=import_losse_knopen
     )
 
     if not gdf_gba.empty:
@@ -567,28 +602,37 @@ def verwerk_grb_data(grb_lagen, osm_ctx, config, args):
     log_timer(config, f"    - Adrestoekenning (`koppel_adressen`): {time.perf_counter() - t_stap:.1f}s")
     t_stap = time.perf_counter()
 
-    gekoppeld['wkt'] = gekoppeld['geometry'].apply(lambda g: g.wkt if g else "")
-    gekoppeld = gekoppeld.drop_duplicates(subset=['wkt'], keep='first').drop(columns=['wkt'])
-    gekoppeld['geometry'] = gekoppeld['geometry'].buffer(0)
-    gekoppeld = gekoppeld.explode(index_parts=False).reset_index(drop=True)
-    gekoppeld = gekoppeld[gekoppeld.geometry.area >= 1.0]
+    gekoppeld['geometry'] = gekoppeld['geometry'].apply(_safe_geom)
+    gekoppeld = gekoppeld[gekoppeld['geometry'].notna()].copy()
 
-    log_timer(config, f"    - Geometrie opschonen & ontdubbelen: {time.perf_counter() - t_stap:.1f}s")
-    t_stap = time.perf_counter()
+    # Ontdubbelen op WKT (of shapely equals_exact / geom_id) vóór explode
+    gekoppeld['wkt'] = gekoppeld['geometry'].apply(lambda g: g.wkt)
+    gekoppeld = gekoppeld.drop_duplicates(subset=['wkt'], keep='first').drop(columns=['wkt'])
+    gekoppeld = gekoppeld[gekoppeld.geometry.area >= 1.0].reset_index(drop=True)
 
     filtering_actief = config.get('filtering', {}).get('active', True) and not args.fno
     if filtering_actief:
-        gekoppeld = filter_existing_gdf(gekoppeld, osm_ctx.existing_polys_3812, threshold=config.get('filtering', {}).get('overlap_threshold', 0.95))
+        print(f"[DEBUG filter] before={len(gekoppeld)} osm_polys={len(osm_ctx.existing_polys_3812)}")
+        gekoppeld = filter_existing_gdf(
+            gekoppeld,
+            osm_ctx.existing_polys_3812,
+            min_dekking=config.get('filtering', {}).get('overlap_threshold', 0.75)
+        )
+        print(f"[DEBUG filter] after={len(gekoppeld)}")
 
     log_timer(config, f"    - Filtering tegen bestaande OSM: {time.perf_counter() - t_stap:.1f}s")
     t_stap = time.perf_counter()
+
+    # Pas ná het filteren exploderen als je topologie/export per los vlak wil doen
+    gekoppeld = gekoppeld.explode(index_parts=False).reset_index(drop=True)
+    gekoppeld = gekoppeld[gekoppeld.geometry.area >= 1.0]
 
     gdf_simplified = verwerk_topologie_en_simplificatie(gekoppeld, osm_ctx.bbox_wgs84, config)
 
     log_timer(config, f"    - Topologie & simplificatie: {time.perf_counter() - t_stap:.1f}s")
     log_timer(config, f"  -> Totaal Transform duur: {time.perf_counter() - t_start:.1f}s")
 
-    return gdf_simplified, extra_address_nodes
+    return gdf_simplified
 
 # ==============================================================================
 # 4. TAGGING & MAPPING (GBG / GBA / KNW)
@@ -734,16 +778,23 @@ def exporteer_verouderde_osm_zoekstring(osm_polys_met_meta, gdf_grb, output_path
     t_start = time.perf_counter()
     t_stap = t_start
 
-    if not osm_polys_met_meta or gdf_grb.empty:
+    if not osm_polys_met_meta or gdf_grb is None or gdf_grb.empty:
         return
 
     BESCHERMDE_BUILDINGS = {'water_tower', 'bunker', 'bridge'}
     BESCHERMDE_KEYS = {'man_made', 'historic', 'tourism', 'natural'}
 
     osm_records = [
-        {'geometry': op['geom'], 'osm_id': op.get('osm_id'), 'timestamp': op.get('timestamp')}
+        {
+            'geometry': op['geom'],
+            'osm_id': op.get('osm_id'),
+            'osm_type': op.get('osm_type', 'way'),
+            'timestamp': op.get('timestamp'),
+        }
         for op in osm_polys_met_meta
-        if 'building' in op.get('tags', {}) and op.get('tags', {}).get('building') not in BESCHERMDE_BUILDINGS and not any(k in op.get('tags', {}) for k in BESCHERMDE_KEYS)
+        if 'building' in op.get('tags', {})
+        and op.get('tags', {}).get('building') not in BESCHERMDE_BUILDINGS
+        and not any(k in op.get('tags', {}) for k in BESCHERMDE_KEYS)
     ]
 
     if not osm_records:
@@ -753,6 +804,23 @@ def exporteer_verouderde_osm_zoekstring(osm_polys_met_meta, gdf_grb, output_path
     if gdf_grb.crs != "EPSG:3812":
         gdf_grb = gdf_grb.to_crs("EPSG:3812")
 
+    gdf_grb = gdf_grb[gdf_grb.geometry.notna() & (~gdf_grb.geometry.is_empty)].copy()
+    if gdf_grb.empty:
+        return
+
+    print(
+        "export gdf_grb:",
+        len(gdf_grb),
+        "empty:",
+        int(gdf_grb.geometry.is_empty.sum()),
+        "invalid:",
+        int((~gdf_grb.geometry.is_valid).sum()),
+        "crs:",
+        gdf_grb.crs,
+        "cols:",
+        list(gdf_grb.columns),
+    )
+
     osm_gdf['area'] = osm_gdf.geometry.area
     osm_gdf = osm_gdf[osm_gdf['area'] > 0].copy()
 
@@ -760,10 +828,13 @@ def exporteer_verouderde_osm_zoekstring(osm_polys_met_meta, gdf_grb, output_path
     leeftijd_grens_dagen = min_leeftijd_jaar * 365.25
 
     def is_oud_genoeg(ts_val):
-        if pd.isna(ts_val): return True
+        if pd.isna(ts_val):
+            return True
         ts = pd.to_datetime(ts_val, errors='coerce')
-        if pd.isna(ts): return True
-        return (huidige_tijd - (ts.tz_localize(None) if hasattr(ts, 'tzinfo') and ts.tzinfo is not None else ts)).days >= leeftijd_grens_dagen
+        if pd.isna(ts):
+            return True
+        ts_naive = ts.tz_localize(None) if getattr(ts, 'tzinfo', None) is not None else ts
+        return (huidige_tijd - ts_naive).days >= leeftijd_grens_dagen
 
     osm_gdf['is_oud'] = osm_gdf['timestamp'].apply(is_oud_genoeg)
     oude_panden = osm_gdf[osm_gdf['is_oud']].copy()
@@ -772,6 +843,7 @@ def exporteer_verouderde_osm_zoekstring(osm_polys_met_meta, gdf_grb, output_path
     t_stap = time.perf_counter()
 
     sindex = gdf_grb.sindex
+    grb_geoms = gdf_grb.geometry
     overlap_ratios = []
 
     for row in oude_panden.itertuples():
@@ -779,11 +851,24 @@ def exporteer_verouderde_osm_zoekstring(osm_polys_met_meta, gdf_grb, output_path
         osm_area = row.area
 
         possible_matches_index = list(sindex.intersection(osm_geom.bounds))
-        possible_matches = gdf_grb.geometry.iloc[possible_matches_index]
-        intersecting_geoms = possible_matches[possible_matches.intersects(osm_geom)]
+        if not possible_matches_index:
+            overlap_ratios.append(0.0)
+            continue
 
-        if not intersecting_geoms.empty:
-            overlap_area = intersecting_geoms.intersection(osm_geom).area.sum()
+        possible_matches = grb_geoms.iloc[possible_matches_index]
+        intersecting_geoms = [
+            g for g in possible_matches
+            if g is not None and not g.is_empty and g.intersects(osm_geom)
+        ]
+
+        if intersecting_geoms:
+            try:
+                union_grb = unary_union(intersecting_geoms)
+                if not union_grb.is_valid:
+                    union_grb = make_valid(union_grb)
+                overlap_area = union_grb.intersection(osm_geom).area
+            except Exception:
+                overlap_area = sum(g.intersection(osm_geom).area for g in intersecting_geoms)
             overlap_ratios.append(overlap_area / osm_area)
         else:
             overlap_ratios.append(0.0)
@@ -794,38 +879,40 @@ def exporteer_verouderde_osm_zoekstring(osm_polys_met_meta, gdf_grb, output_path
     t_stap = time.perf_counter()
 
     wees_panden = oude_panden[oude_panden['overlap_ratio'] < max_overlap_ratio]
-    ids_schoon = list(dict.fromkeys(["".join(filter(str.isdigit, str(oid))) for oid in wees_panden['osm_id'].dropna() if str(oid)]))
 
-    if ids_schoon:
-        zoek_string = "type:way (" + " or ".join([f"id:{oid}" for oid in ids_schoon]) + ")"
-        with open(output_path, "w") as f:
+    way_ids = list(dict.fromkeys([
+        "".join(filter(str.isdigit, str(row.osm_id)))
+        for row in wees_panden.itertuples()
+        if row.osm_type == 'way' and pd.notna(row.osm_id) and str(row.osm_id)
+    ]))
+    rel_ids = list(dict.fromkeys([
+        "".join(filter(str.isdigit, str(row.osm_id)))
+        for row in wees_panden.itertuples()
+        if row.osm_type == 'relation' and pd.notna(row.osm_id) and str(row.osm_id)
+    ]))
+
+    delen = []
+    if way_ids:
+        delen.append("type:way (" + " or ".join([f"id:{oid}" for oid in way_ids]) + ")")
+    if rel_ids:
+        delen.append("type:relation (" + " or ".join([f"id:{oid}" for oid in rel_ids]) + ")")
+
+    if delen:
+        zoek_string = " or ".join(delen)
+        with open(output_path, "w", encoding="utf-8") as f:
             f.write(zoek_string)
-        print(f"JOSM-zoekstring voor {len(ids_schoon)} verouderde wees-panden opgeslagen in '{output_path}'.")
+        print(f"JOSM-zoekstring voor {len(way_ids)} way(s) en {len(rel_ids)} relation(s) opgeslagen in '{output_path}'.")
+    else:
+        with open(output_path, "w", encoding="utf-8") as f:
+            f.write("")
+        print(f"Geen verouderde wees-panden gevonden; '{output_path}' is leeggemaakt.")
 
     log_timer(config, f"    - Leeftijd filtering & export: {time.perf_counter() - t_stap:.1f}s")
     log_timer(config, f"  -> Totaal Export duur: {time.perf_counter() - t_start:.1f}s")
 
-def exporteer_geojson(features_out, extra_address_nodes, osm_bestand):
 
-    if extra_address_nodes:
-        print(f"--> {len(extra_address_nodes)} extra samengevoegde adresnode(s) aangemaakt.")
-        gdf_extra = gpd.GeoDataFrame(extra_address_nodes, crs="EPSG:3812").to_crs("EPSG:4326")
-        for row in gdf_extra.itertuples():
-            geom = getattr(row, 'geometry', None)
-            if geom and not geom.is_empty:
-                ext_props = {
-                    "addr:street": getattr(row, 'addr_street', getattr(row, 'addr:street', '')),
-                    "addr:housenumber": getattr(row, 'addr_housenumber', getattr(row, 'addr:housenumber', ''))
-                }
-                # OOK addr:unit meenemen voor extra nodes indien aanwezig:
-                unit_val = getattr(row, 'addr_unit', getattr(row, 'addr:unit', None))
-                if pd.notna(unit_val) and str(unit_val).strip() != '':
-                    ext_props["addr:unit"] = str(unit_val).strip()
+def exporteer_geojson(features_out, osm_bestand):
 
-                fixme_val = getattr(row, 'fixme', None)
-                if pd.notna(fixme_val):
-                    ext_props['fixme'] = fixme_val
-                features_out.append({"type": "Feature", "properties": ext_props, "geometry": mapping(geom)})
 
     nieuwe_adres_nodes = []
     for feat in features_out:
@@ -980,7 +1067,7 @@ def main():
     t_stap = time.perf_counter()
 
     # 2. TRANSFORM
-    gdf_simplified, extra_address_nodes = verwerk_grb_data(grb_lagen, osm_ctx, config, args)
+    gdf_simplified = verwerk_grb_data(grb_lagen, osm_ctx, config, args)
 
     duur = time.perf_counter() - t_stap
     log_timer(config, f"  -> 2. Transform (GRB data verwerking & filtering) voltooid in {duur:.1f}s")
@@ -994,8 +1081,16 @@ def main():
     t_stap = time.perf_counter()
 
     # 4. EXPORT
-    exporteer_verouderde_osm_zoekstring(osm_ctx.existing_polys_3812, grb_lagen['gbg'], output_path="to_check.txt", config=config)
-    output_filepath = exporteer_geojson(features_out, extra_address_nodes, args.osm_bestand)
+    grb_referentie_lagen = [
+        gdf for key in ('gbg', 'gba', 'knw')
+        if (gdf := grb_lagen.get(key)) is not None and not gdf.empty
+    ]
+    gdf_grb_alle = (
+        gpd.GeoDataFrame(pd.concat(grb_referentie_lagen, ignore_index=True), crs="EPSG:3812")
+        if grb_referentie_lagen else gpd.GeoDataFrame(geometry=[], crs="EPSG:3812")
+    )
+    exporteer_verouderde_osm_zoekstring(osm_ctx.existing_polys_3812, gdf_grb_alle, output_path="to_check.txt", config=config)
+    output_filepath = exporteer_geojson(features_out, args.osm_bestand)
 
     duur = time.perf_counter() - t_stap
     log_timer(config, f"  -> 4. Export (GeoJSON & checks) voltooid in {duur:.1f}s")
