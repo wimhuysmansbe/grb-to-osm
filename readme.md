@@ -1,5 +1,5 @@
 > [!WARNING]
-> **Momenteel niet volledig werkend (WIP):** De adresverwerking en de delete-detectie voor GBA-objecten bevatten momenteel bugs, en `<bounds>` is nog verplicht in het input-OSM-bestand. Gebruik de output voorlopig alleen na handmatige controle in JOSM.
+>  `<bounds>` is nog verplicht in het input-OSM-bestand. 
 
 # GRB to OSM Building & Address Processor
 
