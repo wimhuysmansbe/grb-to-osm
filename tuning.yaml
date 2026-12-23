@@ -8,16 +8,17 @@ filtering:
 
   # Drempelwaarde voor overlap (0.85 = 85%, 0.95 = 95%)
   # Bepaalt wanneer een GRB-gebouw als 'reeds aanwezig' in OSM wordt beschouwd
+  # 0.50 (toevoegen ontbrekende gebouwen) - 0.95 (nauwkeurigheid bestaande mapping nakijken)
   overlap_threshold: 0.75
 
 addressing:
   # Uitgeschakeld: losse GRB-adresknopen vervuilen de hoofdimport
-  # Toekomstig: aparte diagnostische laag voor adresconflicten / ontbrekende adressen
+  # Toekomstig: Eventueel aparte diagnostische laag voor adresconflicten / ontbrekende adressen
   export_address_debug_layer: false
 
 topology:
   # ===================================================================
-  # WAARSCHUWING: AFBBLIJVEN VAN DEZE PARAMETERS!
+  # WAARSCHUWING
   # Wijzig dit alleen als je precies weet hoe TopoJSON en Douglas-Peucker
   # simplificatie werken op vectorgeometrie.
   # ===================================================================

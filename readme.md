@@ -13,11 +13,11 @@ Het script haalt gebouwen en adressen rechtstreeks op via WFS in het **Lambert 2
 
 * **Topologische Integriteit:** Gebruikt TopoJSON met instelbare precisie (standaard `0.05m` / 5 cm) om geimporteerde shapes te filteren (colineaire punten, punten beneden nauwkeurigheid GRB) .
 
-* **Slimme Filtering:** Vergelijkt GRB-polygonen met bestaande OSM-gebouwen op basis van ruimtelijke overlap (`overlap_threshold`) en versiedatum (source:geometry:date van grb, versiedatum osm).
+* **Filtering:** Vergelijkt GRB-polygonen met bestaande OSM-gebouwen op basis van ruimtelijke overlap (`overlap_threshold`).
 
-* **Best guess tagging naar osm standaard : GBG : addr:street & housenumber (spatial match), source tagging, building yes of house. GBA : building steps/roof, building:part. KNW building=service (gas/elektriciteit), silo en work in progress voor andere types**
+* **Best guess tagging naar osm standaard : GBG : addr:street & housenumber (spatial match), source tagging, building yes of house. GBA : building steps/roof, building:part. KNW building=service (gas/elektriciteit), silo **
 
-* **Automatische JOSM Import:** Stuurt het gegenereerde GeoJSON-bestand direct naar JOSM via Remote Control, inclusief een zoekstring (`to_check.txt`) om eventuele verdwenen/gesloopte panden snel op te sporen.
+* **Import naar JOSM:** Stuurt het gegenereerde GeoJSON-bestand direct naar JOSM via Remote Control, zoekstring (`to_check.txt`) in werkmap om eventuele verdwenen/gesloopte panden snel op te sporen (copy/paste in josm search, select activeren).
 
 ## 🛠️ Vereisten
 
@@ -36,17 +36,17 @@ Om het GeoJSON-bestand automatisch in JOSM te laten openen zonder handmatig te h
 
 1. Open **JOSM**.
 
-2. Ga naar **Voorkeuren** (`F12`) $\rightarrow$ **Remote Control** (het afstandsbediening-icoontje).
+2. Ga naar **Voorkeuren** (`F12`) **Remote Control**.
 
 3. Vink **Remote Control inschakelen** aan.
 
-4. **BELANGRIJK:** Vink het vakje **Toegang tot lokale bestanden toestaan** (*Allow access to local files*) aan.
+4. BELANGRIJK:Vink het vakje **Toegang tot lokale bestanden toestaan** (*Allow access to local files*) aan.
 
 5. Zorg dat JOSM openstaat voordat je het script uitvoert.
 
-## ⚙️ Configuratie (`config.yaml`)
+## ⚙️ Configuratie (`tuning.yaml`)
 
-Alle instellingen kunnen worden aangepast via de meegeleverde `config.yaml`:
+Alle instellingen kunnen worden aangepast via de meegeleverde `tuning.yaml`:
 
 ```
 # =====================================================================
@@ -59,16 +59,17 @@ filtering:
 
   # Drempelwaarde voor overlap (0.85 = 85%, 0.95 = 95%)
   # Bepaalt wanneer een GRB-gebouw als 'reeds aanwezig' in OSM wordt beschouwd
-  overlap_threshold: 0.95
+  # 0.50 (toevoegen ontbrekende gebouwen) - 0.95 (nauwkeurigheid bestaande mapping nakijken)
+  overlap_threshold: 0.75
 
 addressing:
-  # Overgebleven losse adrespunten uit GRB toevoegen als losse knopen?
-  # Standaard: false
-  import_loose_address_nodes: false
+  # Uitgeschakeld: losse GRB-adresknopen vervuilen de hoofdimport
+  # Toekomstig: Eventueel aparte diagnostische laag voor adresconflicten / ontbrekende adressen
+  export_address_debug_layer: false
 
 topology:
   # ===================================================================
-  # WAARSCHUWING: AFBBLIJVEN VAN DEZE PARAMETERS!
+  # WAARSCHUWING
   # Wijzig dit alleen als je precies weet hoe TopoJSON en Douglas-Peucker
   # simplificatie werken op vectorgeometrie.
   # ===================================================================
@@ -84,7 +85,7 @@ topology:
 2. Voer het script uit via de terminal:
 
 ```
-python3 import.py osm_bestand werkgebied.osm
+python3 import.py osm_bestand (-fno : filtering uit, haal alles op)
 
 ```
 

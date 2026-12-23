@@ -38,7 +38,7 @@ def laad_configuratie(config_pad="tuning.yaml"):
     standaard_config = {
         'filtering': {
             'active': True,
-            'overlap_threshold': 0.95
+            'overlap_threshold': 0.75
         },
         'addressing': {
             'export_address_debug_layer': False
@@ -610,15 +610,15 @@ def verwerk_grb_data(grb_lagen, osm_ctx, config, args):
     gekoppeld = gekoppeld.drop_duplicates(subset=['wkt'], keep='first').drop(columns=['wkt'])
     gekoppeld = gekoppeld[gekoppeld.geometry.area >= 1.0].reset_index(drop=True)
 
-    filtering_actief = config.get('filtering', {}).get('active', True) and not args.fno
+    filtering_cfg = config.get('filtering') or {}
+    filtering_actief = filtering_cfg.get('active', True) and not args.fno
+
     if filtering_actief:
-        print(f"[DEBUG filter] before={len(gekoppeld)} osm_polys={len(osm_ctx.existing_polys_3812)}")
         gekoppeld = filter_existing_gdf(
             gekoppeld,
             osm_ctx.existing_polys_3812,
-            min_dekking=config.get('filtering', {}).get('overlap_threshold', 0.75)
+            min_dekking=filtering_cfg.get('overlap_threshold', 0.75),
         )
-        print(f"[DEBUG filter] after={len(gekoppeld)}")
 
     log_timer(config, f"    - Filtering tegen bestaande OSM: {time.perf_counter() - t_stap:.1f}s")
     t_stap = time.perf_counter()
