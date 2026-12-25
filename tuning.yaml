@@ -10,7 +10,6 @@ filtering:
   # Bepaalt wanneer een GRB-gebouw als 'reeds aanwezig' in OSM wordt beschouwd
   # 0.50 (toevoegen ontbrekende gebouwen) - 0.95 (nauwkeurigheid bestaande mapping nakijken)
   overlap_threshold: 0.75
-
 addressing:
   # Uitgeschakeld: losse GRB-adresknopen vervuilen de hoofdimport
   # Toekomstig: Eventueel aparte diagnostische laag voor adresconflicten / ontbrekende adressen

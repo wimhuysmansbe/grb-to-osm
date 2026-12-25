@@ -25,7 +25,7 @@ from pyproj import Transformer
 import topojson as tp
 from concurrent.futures import ThreadPoolExecutor
 from shapely.ops import snap
-from address_handler import koppel_adressen
+from address_handler import koppel_adressen_grb, filter_en_bundel_adressen
 
 logging.basicConfig(filename='adres_koppelingen.log', level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
@@ -115,7 +115,6 @@ def _rings_to_polygons(linestrings):
     polys = [p for p in polygonize(merged) if not p.is_empty and p.area > 0]
     if polys:
         return polys
-    # Fallback voor niet-gesloten of licht overlappende delen
     out = []
     for ls in linestrings:
         if ls.is_ring and len(ls.coords) >= 4:
@@ -132,7 +131,6 @@ def _safe_geom(geom):
     fixed = make_valid(geom)
     if fixed is None or fixed.is_empty:
         return None
-    # make_valid kan GeometryCollection opleveren; hou vlakken over
     if fixed.geom_type == 'GeometryCollection':
         parts = [g for g in fixed.geoms if g.geom_type in ('Polygon', 'MultiPolygon') and not g.is_empty]
         if not parts:
@@ -284,7 +282,6 @@ class OsmContext:
                     if not outers:
                         continue
 
-                    # Koppel elke inner-polygoon aan de outer waar hij (grotendeels) in valt
                     holes_per_outer = [[] for _ in outers]
                     for inner in inners:
                         rep = inner.representative_point()
@@ -385,12 +382,13 @@ def haal_alle_grb_lagen_op(bbox_3812):
         'gbg': "GRB:GBG",
         'gba': "GRB:GBA",
         'knw': "GRB:KNW",
+        'adp': "GRB:ADP",
         'adres': "GRB:Adres",
         'wegsegment': "GRB:Wegsegment"
     }
 
     resultaten = {}
-    with ThreadPoolExecutor(max_workers=5) as executor:
+    with ThreadPoolExecutor(max_workers=6) as executor:
         future_to_key = {
             executor.submit(haal_wfs_data_op, typename, bbox_3812): key
             for key, typename in lagen.items()
@@ -410,14 +408,16 @@ def haal_alle_grb_lagen_op(bbox_3812):
 # 3. TRANSFORMATIE & RUIMTELIJKE VERWERKING
 # ==============================================================================
 
-def _safe_geom(geom):
-    if geom is None or geom.is_empty:
-        return None
-    return geom if geom.is_valid else make_valid(geom)
-
-def filter_existing_gdf(gdf_grb, existing_osm_polys, min_dekking=0.75):
+def filter_existing_gdf(gdf_grb, existing_osm_polys, min_dekking=0.75, debug=False):
     if gdf_grb.empty or not existing_osm_polys:
         return gdf_grb
+
+    try:
+        drempel = float(min_dekking)
+    except (TypeError, ValueError):
+        drempel = 0.75
+    if not (0.0 <= drempel <= 1.0):
+        drempel = 0.75
 
     osm_geoms = [
         _safe_geom(item['geom'])
@@ -431,26 +431,38 @@ def filter_existing_gdf(gdf_grb, existing_osm_polys, min_dekking=0.75):
     osm_clean = [g for _, g in valid_pairs]
     tree = STRtree(osm_clean)
 
+    tellers = {
+        'totaal': len(gdf_grb),
+        'ongeldig_of_leeg': 0,
+        'geen_kandidaten': 0,
+        'union_mislukt': 0,
+        'weggefilterd_dekking': 0,
+        'behouden': 0,
+    }
+
     keep_mask = []
     for grb_geom in gdf_grb.geometry:
         g_grb = _safe_geom(grb_geom)
         if g_grb is None or g_grb.area <= 0:
+            tellers['ongeldig_of_leeg'] += 1
             keep_mask.append(False)
             continue
 
         cand_indices = tree.query(g_grb)
         if len(cand_indices) == 0:
+            tellers['geen_kandidaten'] += 1
             keep_mask.append(True)
             continue
 
-        # Neem unie van overlappende OSM-vlakken (behoudt gaten als die in beide/één zitten)
         candidates = [osm_clean[idx] for idx in cand_indices if osm_clean[idx].intersects(g_grb)]
         if not candidates:
+            tellers['geen_kandidaten'] += 1
             keep_mask.append(True)
             continue
 
         osm_union = _safe_geom(unary_union(candidates))
         if osm_union is None:
+            tellers['union_mislukt'] += 1
             keep_mask.append(True)
             continue
 
@@ -458,12 +470,27 @@ def filter_existing_gdf(gdf_grb, existing_osm_polys, min_dekking=0.75):
         inter_area = inter.area if inter is not None else 0.0
         dekking = inter_area / g_grb.area
 
-        # Optioneel: extra vangnet voor gat-verschil (GRB vs OSM oppervlakte-afwijking)
-        # Als OSM dichtgepleisterd is, kan dekking hoog zijn terwijl netto oppervlakte afwijkt.
-        is_covered = dekking >= min_dekking
+        is_covered = dekking >= drempel
+        if is_covered:
+            tellers['weggefilterd_dekking'] += 1
+        else:
+            tellers['behouden'] += 1
         keep_mask.append(not is_covered)
 
-    return gdf_grb[keep_mask].copy()
+    result = gdf_grb[keep_mask].copy()
+
+    if debug:
+        print(
+            f"[filter_existing_gdf] drempel={drempel:.2f} | "
+            f"totaal={tellers['totaal']} -> behouden={len(result)} "
+            f"(nieuw/geen_match={tellers['geen_kandidaten']}, "
+            f"onder_drempel={tellers['behouden']}, "
+            f"weggefilterd={tellers['weggefilterd_dekking']}, "
+            f"ongeldig={tellers['ongeldig_of_leeg']}, "
+            f"union_mislukt={tellers['union_mislukt']})"
+        )
+
+    return result
 
 def verwerk_topologie_en_simplificatie(gekoppeld, bbox_wgs84, config):
     t_start = time.perf_counter()
@@ -500,13 +527,9 @@ def verwerk_topologie_en_simplificatie(gekoppeld, bbox_wgs84, config):
 
     quant = int(langste_zijde / GEWENSTE_STAP_METER) if langste_zijde > 0 else 1000
 
-    # --- VEILIGHEIDSMAATREGEL: BEWAAR ALLE ATTRIBUTEN APART ---
     gekoppeld['temp_topo_id'] = range(len(gekoppeld))
-
-    # Bewaar alle niet-geometrische kolommen (inclusief addr:*, OIDN, etc.)
     attributen_df = gekoppeld.drop(columns=['geometry'], errors='ignore').copy()
 
-    # Geef enkel de geometrie en de unieke ID mee aan TopoJSON
     gekoppeld_geometrie_only = gekoppeld[['temp_topo_id', 'geometry']].copy()
     dummy_poly = box(minx_gesnapt, miny_gesnapt, maxx_gesnapt, maxy_gesnapt)
 
@@ -515,7 +538,6 @@ def verwerk_topologie_en_simplificatie(gekoppeld, bbox_wgs84, config):
 
     gekoppeld_gecombineerd = pd.concat([gekoppeld_geometrie_only, dummy_row], ignore_index=True)
 
-    # TopoJSON verwerking puur op geometrie
     topo = tp.Topology(gekoppeld_gecombineerd, prequantize=quant).toposimplify(TOLERANCE_METERS).to_gdf()
 
     topo = topo[topo['is_dummy'] != True].copy()
@@ -525,17 +547,14 @@ def verwerk_topologie_en_simplificatie(gekoppeld, bbox_wgs84, config):
     log_timer(config, f"      - Topo | buffer & snap_naar_buren: {time.perf_counter() - t_stap:.2f}s")
     t_stap = time.perf_counter()
 
-    # --- KOPPEL ALLE ATTRIBUTEN WEER TERUG VIA 'temp_topo_id' ---
     if 'temp_topo_id' in topo.columns:
         topo['temp_topo_id'] = topo['temp_topo_id'].astype(int)
-        # Merge de versimpelde geometrieën terug op de originele attributentabel
         gdf_merged = attributen_df.merge(topo[['temp_topo_id', 'geometry']], on='temp_topo_id', how='inner', suffixes=('', '_topo'))
         if 'geometry_topo' in gdf_merged.columns:
             gdf_merged['geometry'] = gdf_merged['geometry_topo']
             gdf_merged = gdf_merged.drop(columns=['geometry_topo'], errors='ignore')
         gdf_simplified = gpd.GeoDataFrame(gdf_merged, geometry='geometry', crs=gekoppeld.crs)
     else:
-        # Fallback als TopoJSON de ID-kolom mocht strippen
         topo.index = gekoppeld.index[:len(topo)]
         attributen_df_subset = attributen_df.loc[topo.index].copy()
         attributen_df_subset['geometry'] = topo['geometry']
@@ -575,13 +594,26 @@ def verwerk_grb_data(grb_lagen, osm_ctx, config, args):
 
     mapping_columns = {}
     for col in ["HUISNR", "huisnummer", "Huisnummer"]:
-        if col in gdf_addr.columns: mapping_columns[col] = "addr:housenumber"
+        if col in gdf_addr.columns:
+            mapping_columns[col] = "addr:housenumber"
+            break
     for col in ["STRAATNM", "straatnaam", "Straatnaam"]:
-        if col in gdf_addr.columns: mapping_columns[col] = "addr:street"
+        if col in gdf_addr.columns:
+            mapping_columns[col] = "addr:street"
+            break
     for col in ["BUSNR", "busnr", "BUS", "bus"]:
-        if col in gdf_addr.columns: mapping_columns[col] = "addr:unit"
+        if col in gdf_addr.columns:
+            mapping_columns[col] = "addr:unit"
+            break
 
-    sub_addr = gdf_addr[[c for c in mapping_columns.keys()] + ['geometry']].rename(columns=mapping_columns)
+    addr_cols = [c for c in mapping_columns.keys() if c in gdf_addr.columns]
+    if not gdf_addr.empty and addr_cols and "geometry" in gdf_addr.columns:
+        sub_addr = gdf_addr[addr_cols + ["geometry"]].rename(columns=mapping_columns)
+    else:
+        sub_addr = gpd.GeoDataFrame(
+            columns=["addr:street", "addr:housenumber", "addr:unit", "geometry"],
+            crs=gdf_addr.crs if hasattr(gdf_addr, "crs") and gdf_addr.crs else "EPSG:3812",
+        )
 
     te_koppelen_objecten = pd.concat([gdf_poly, gdf_knw], ignore_index=True) if not gdf_knw.empty else gdf_poly
 
@@ -589,9 +621,13 @@ def verwerk_grb_data(grb_lagen, osm_ctx, config, args):
     t_stap = time.perf_counter()
 
     # TODO: aparte diagnostische laag voor adresconflicten / ontbrekende GRB-adressen
-    gekoppeld = koppel_adressen(
+    koppelingen = koppel_adressen_grb(
         gdf_poly=te_koppelen_objecten,
         sub_addr=sub_addr,
+    )
+    gekoppeld, extra_address_nodes = filter_en_bundel_adressen(
+        gdf_poly=te_koppelen_objecten,
+        koppelingen=koppelingen,
         gdf_wsm=gdf_wsm,
         existing_osm_addresses=osm_ctx.existing_addresses_buffered_3812,
     )
@@ -605,7 +641,6 @@ def verwerk_grb_data(grb_lagen, osm_ctx, config, args):
     gekoppeld['geometry'] = gekoppeld['geometry'].apply(_safe_geom)
     gekoppeld = gekoppeld[gekoppeld['geometry'].notna()].copy()
 
-    # Ontdubbelen op WKT (of shapely equals_exact / geom_id) vóór explode
     gekoppeld['wkt'] = gekoppeld['geometry'].apply(lambda g: g.wkt)
     gekoppeld = gekoppeld.drop_duplicates(subset=['wkt'], keep='first').drop(columns=['wkt'])
     gekoppeld = gekoppeld[gekoppeld.geometry.area >= 1.0].reset_index(drop=True)
@@ -617,13 +652,12 @@ def verwerk_grb_data(grb_lagen, osm_ctx, config, args):
         gekoppeld = filter_existing_gdf(
             gekoppeld,
             osm_ctx.existing_polys_3812,
-            min_dekking=filtering_cfg.get('overlap_threshold', 0.75),
+            min_dekking=filtering_cfg.get('overlap_threshold', 0.75), debug=True,
         )
 
     log_timer(config, f"    - Filtering tegen bestaande OSM: {time.perf_counter() - t_stap:.1f}s")
     t_stap = time.perf_counter()
 
-    # Pas ná het filteren exploderen als je topologie/export per los vlak wil doen
     gekoppeld = gekoppeld.explode(index_parts=False).reset_index(drop=True)
     gekoppeld = gekoppeld[gekoppeld.geometry.area >= 1.0]
 
@@ -671,6 +705,28 @@ def verwerk_knw_attributen(props):
 
     return new_props
 
+def _tel_units(waarde):
+    if waarde is None:
+        return 0
+    tekst = str(waarde).strip()
+    if not tekst or tekst.lower() in {"nan", "none", "nat", "<na>"}:
+        return 0
+    totaal = 0
+    for deel in re.split(r"[;,]", tekst):
+        d = deel.strip()
+        if not d:
+            continue
+        m = re.match(r"^(\d+)\s*-\s*(\d+)$", d)
+        if m:
+            start, einde = int(m.group(1)), int(m.group(2))
+            if einde >= start:
+                totaal += max(2, (einde - start) // 2 + 1)
+            else:
+                totaal += 1
+        else:
+            totaal += 1
+    return totaal
+
 def ken_osm_tags_toe(gdf_simplified, osm_ctx):
     features_out = []
 
@@ -703,8 +759,21 @@ def ken_osm_tags_toe(gdf_simplified, osm_ctx):
         ref_val = f"{prefix}/{clean_id}" if clean_id is not None else None
 
         housenumber = props.get('addr:housenumber') or props.get('addr_housenumber')
-        heeft_adres = bool(housenumber and str(housenumber).strip() and str(housenumber).lower() not in ["nan", "none"])
+        heeft_adres = bool(
+            housenumber
+            and str(housenumber).strip()
+            and str(housenumber).lower() not in {"nan", "none", "nat", "<na>"}
+        )
         in_farmyard = any(fy.intersects(geom_obj) for fy in osm_ctx.existing_farmyards_wgs84)
+
+        aantal_units = sum(
+            _tel_units(v)
+            for k, v in props.items()
+            if (
+                re.match(r'^addr:(\d+:)?(unit|flats)$', str(k))
+                or k in {"addr:unit", "addr_unit", "addr:flats", "addr_flats", "busnr", "bus"}
+            )
+        )
 
         new_props = None
 
@@ -718,44 +787,46 @@ def ken_osm_tags_toe(gdf_simplified, osm_ctx):
 
             for key, val in props.items():
                 clean_key = key.replace('_', ':') if key.startswith('addr_') else key
-                if clean_key.startswith('addr:') and val is not None and str(val).strip() != "" and str(val).lower() not in ["nan", "none"]:
-                    new_props[clean_key] = str(val)
+                if (
+                    clean_key.startswith('addr:')
+                    and val is not None
+                    and str(val).strip() != ""
+                    and str(val).lower() not in {"nan", "none", "nat", "<na>"}
+                ):
+                    new_props[clean_key] = str(val).strip()
 
             fixme_val = props.get('fixme')
-            if fixme_val is not None and str(fixme_val).strip() != "" and str(fixme_val).lower() not in ["nan", "none"]:
-                new_props['fixme'] = str(fixme_val)
+            if fixme_val is not None and str(fixme_val).strip() != "" and str(fixme_val).lower() not in {"nan", "none", "nat", "<na>"}:
+                new_props['fixme'] = str(fixme_val).strip()
 
-        else: # GBG
+        else:  # GBG
             new_props = {}
-
-            # Tel hoeveel bussen/units er aan dit gebouw gekoppeld zijn
-            aantal_units = sum(
-                1 for k, v in props.items()
-                if (re.match(r'^addr:(\d+:)?unit$', k) or k in ['addr:unit', 'addr_unit', 'busnr', 'bus'])
-                and v is not None and str(v).strip() != "" and str(v).lower() not in ["nan", "none"]
-            )
 
             if in_farmyard:
                 building_type = 'farm' if heeft_adres else 'farm_auxiliary'
             elif aantal_units >= 4:
-                building_type = 'apartments'  # <--- HET APPARTEMENTEN-FILTER!
+                building_type = 'apartments'
             else:
                 building_type = 'house' if heeft_adres else 'yes'
 
             new_props['building'] = building_type
 
-        # Vangnet voor overige addr:* en addr_* velden
         for key, val in props.items():
             clean_key = key
             if key.startswith('addr_'):
                 clean_key = key.replace('_', ':', 1).replace('_', ':')
 
-            if clean_key.startswith('addr:') and val is not None and str(val).strip() != "" and str(val).lower() not in ["nan", "none"]:
+            if (
+                clean_key.startswith('addr:')
+                and val is not None
+                and str(val).strip() != ""
+                and str(val).lower() not in {"nan", "none", "nat", "<na>"}
+            ):
                 new_props[clean_key] = str(val).strip()
 
         fixme_val = props.get('fixme')
-        if fixme_val is not None and str(fixme_val).strip() != "" and str(fixme_val).lower() not in ["nan", "none"]:
-            new_props['fixme'] = str(fixme_val)
+        if fixme_val is not None and str(fixme_val).strip() != "" and str(fixme_val).lower() not in {"nan", "none", "nat", "<na>"}:
+            new_props['fixme'] = str(fixme_val).strip()
 
         if date_val:
             new_props['source:geometry:date'] = date_val
@@ -807,19 +878,6 @@ def exporteer_verouderde_osm_zoekstring(osm_polys_met_meta, gdf_grb, output_path
     gdf_grb = gdf_grb[gdf_grb.geometry.notna() & (~gdf_grb.geometry.is_empty)].copy()
     if gdf_grb.empty:
         return
-
-    print(
-        "export gdf_grb:",
-        len(gdf_grb),
-        "empty:",
-        int(gdf_grb.geometry.is_empty.sum()),
-        "invalid:",
-        int((~gdf_grb.geometry.is_valid).sum()),
-        "crs:",
-        gdf_grb.crs,
-        "cols:",
-        list(gdf_grb.columns),
-    )
 
     osm_gdf['area'] = osm_gdf.geometry.area
     osm_gdf = osm_gdf[osm_gdf['area'] > 0].copy()
@@ -891,17 +949,26 @@ def exporteer_verouderde_osm_zoekstring(osm_polys_met_meta, gdf_grb, output_path
         if row.osm_type == 'relation' and pd.notna(row.osm_id) and str(row.osm_id)
     ]))
 
-    delen = []
-    if way_ids:
-        delen.append("type:way (" + " or ".join([f"id:{oid}" for oid in way_ids]) + ")")
-    if rel_ids:
-        delen.append("type:relation (" + " or ".join([f"id:{oid}" for oid in rel_ids]) + ")")
+    def _maak_chunks(ids, prefix, chunk_size=250):
+        regels = []
+        for i in range(0, len(ids), chunk_size):
+            deel = ids[i:i + chunk_size]
+            expr = " OR ".join(f"id:{oid}" for oid in deel)
+            regels.append(f"{prefix} ({expr})" if len(deel) > 1 else f"{prefix} id:{deel[0]}")
+        return regels
 
-    if delen:
-        zoek_string = " or ".join(delen)
+    regels = []
+    regels.extend(_maak_chunks(way_ids, "type:way"))
+    regels.extend(_maak_chunks(rel_ids, "type:relation"))
+
+    if regels:
+        zoek_string = "\n".join(regels)
         with open(output_path, "w", encoding="utf-8") as f:
             f.write(zoek_string)
-        print(f"JOSM-zoekstring voor {len(way_ids)} way(s) en {len(rel_ids)} relation(s) opgeslagen in '{output_path}'.")
+        print(
+            f"JOSM-zoekstring ({len(regels)} regel(s)) voor {len(way_ids)} way(s) "
+            f"en {len(rel_ids)} relation(s) opgeslagen in '{output_path}'."
+        )
     else:
         with open(output_path, "w", encoding="utf-8") as f:
             f.write("")
@@ -912,16 +979,15 @@ def exporteer_verouderde_osm_zoekstring(osm_polys_met_meta, gdf_grb, output_path
 
 
 def exporteer_geojson(features_out, osm_bestand):
-
-
     nieuwe_adres_nodes = []
     for feat in features_out:
         props = feat.get("properties", {})
         geom_dict = feat.get("geometry")
 
-        # Zoek naar indices van multi-adressen (bijv. addr:1:street)
-        n_indices = sorted([int(re.match(r'^addr:(\d+):street$', k).group(1))
-                            for k in list(props.keys()) if re.match(r'^addr:(\d+):street$', k)])
+        n_indices = sorted([
+            int(re.match(r'^addr:(\d+):street$', k).group(1))
+            for k in list(props.keys()) if re.match(r'^addr:(\d+):street$', k)
+        ])
 
         if n_indices and geom_dict:
             try:
@@ -935,23 +1001,22 @@ def exporteer_geojson(features_out, osm_bestand):
                     s_key = f'addr:{n}:street'
                     h_key = f'addr:{n}:housenumber'
                     u_key = f'addr:{n}:unit'
+                    f_key = f'addr:{n}:flats'
 
                     street_val = props.get(s_key)
                     housenumber_val = props.get(h_key)
                     unit_val = props.get(u_key)
+                    flats_val = props.get(f_key)
 
-                    # ALLEEN SKIPPEN ALS DIT SPECIFIEKE NEVENADRES EEN UNIT/BUS HEEFT
-                    if unit_val and str(unit_val).strip() != '' and str(unit_val).lower() not in ['nan', 'none']:
-                        # Verwijder deze unit-tags van het hoofdpand en skip de node-aanmaak
-                        props.pop(s_key, None)
-                        props.pop(h_key, None)
-                        props.pop(u_key, None)
-                        continue
-
-                    # Als er GEEN unit is, mogen we dit nevenadres WÉL gewoon afsplitsen!
-                    street_val = props.pop(s_key, None)
-                    housenumber_val = props.pop(h_key, None)
+                    props.pop(s_key, None)
+                    props.pop(h_key, None)
                     props.pop(u_key, None)
+                    props.pop(f_key, None)
+
+                    if (unit_val and str(unit_val).strip().lower() not in {'', 'nan', 'none'}) or (
+                        flats_val and str(flats_val).strip().lower() not in {'', 'nan', 'none'}
+                    ):
+                        continue
 
                     if street_val and housenumber_val:
                         if total_extra == 1:
@@ -962,14 +1027,12 @@ def exporteer_geojson(features_out, osm_bestand):
                             dy = offset_deg * math.sin(angle)
                             offset_pt = Point(base_pt.x + dx, base_pt.y + dy)
 
-                        node_props = {
-                            "addr:street": str(street_val).strip(),
-                            "addr:housenumber": str(housenumber_val).strip()
-                        }
-
                         nieuwe_adres_nodes.append({
                             "type": "Feature",
-                            "properties": node_props,
+                            "properties": {
+                                "addr:street": str(street_val).strip(),
+                                "addr:housenumber": str(housenumber_val).strip()
+                            },
                             "geometry": mapping(offset_pt)
                         })
             except Exception as e:
@@ -1040,7 +1103,6 @@ def exporteer_raw_grb_geojson(grb_lagen, osm_bestand):
 # ==============================================================================
 
 def main():
-
     parser = argparse.ArgumentParser(description="Leest een JOSM .osm-bestand en haalt GRB-gebouwen op.")
     parser.add_argument("osm_bestand", help="Pad naar het JOSM .osm-bestand")
     parser.add_argument("-fno", action='store_true', help="Schakel filtering uit (overrules config).")
@@ -1056,7 +1118,6 @@ def main():
 
     print("=== Start import pipeline ===")
 
-    # 1. EXTRACT
     config = laad_configuratie(args.config)
     osm_ctx = OsmContext(args.osm_bestand)
     grb_lagen = haal_alle_grb_lagen_op(osm_ctx.bbox_3812)
@@ -1066,21 +1127,18 @@ def main():
     log_timer(config, f"  -> 1. Extract (config, OSM context & GRB lagen ophalen) voltooid in {duur:.1f}s")
     t_stap = time.perf_counter()
 
-    # 2. TRANSFORM
     gdf_simplified = verwerk_grb_data(grb_lagen, osm_ctx, config, args)
 
     duur = time.perf_counter() - t_stap
     log_timer(config, f"  -> 2. Transform (GRB data verwerking & filtering) voltooid in {duur:.1f}s")
     t_stap = time.perf_counter()
 
-    # 3. TAGGING
     features_out = ken_osm_tags_toe(gdf_simplified, osm_ctx)
 
     duur = time.perf_counter() - t_stap
     log_timer(config, f"  -> 3. Tagging voltooid in {duur:.1f}s")
     t_stap = time.perf_counter()
 
-    # 4. EXPORT
     grb_referentie_lagen = [
         gdf for key in ('gbg', 'gba', 'knw')
         if (gdf := grb_lagen.get(key)) is not None and not gdf.empty
