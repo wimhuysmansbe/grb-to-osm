@@ -39,74 +39,6 @@ def sorteer_huisnummer(val):
     return (1, 0, val_str.lower(), val_str)
 
 
-def formatteer_huisnummers(huisnummers):
-    if not huisnummers:
-        return None
-    gesorteerde_invoer = sorted(huisnummers, key=sorteer_huisnummer)
-    pure_nums = []
-    suffix_dict = {}
-    other_vals = []
-
-    for h in gesorteerde_invoer:
-        h_str = str(h).strip()
-        match = re.match(r'^(\d+)([A-Za-z]+)?$', h_str)
-        if match:
-            num = int(match.group(1))
-            suffix = match.group(2)
-            if not suffix:
-                pure_nums.append(num)
-            else:
-                suffix_dict.setdefault(num, []).append(suffix.upper())
-        else:
-            other_vals.append(h_str)
-
-    result_parts = []
-    if pure_nums:
-        num_ints = sorted(set(pure_nums))
-        if num_ints:
-            chunks = []
-            current_chunk = [num_ints[0]]
-            step = (
-                num_ints[1] - num_ints[0]
-                if len(num_ints) > 1 and (num_ints[1] - num_ints[0]) in (1, 2)
-                else 1
-            )
-
-            for i in range(1, len(num_ints)):
-                expected = current_chunk[-1] + step
-                if num_ints[i] == expected:
-                    current_chunk.append(num_ints[i])
-                else:
-                    chunks.append(current_chunk)
-                    current_chunk = [num_ints[i]]
-                    if i < len(num_ints) - 1:
-                        s_cand = num_ints[i + 1] - num_ints[i]
-                        step = s_cand if s_cand in (1, 2) else 1
-            chunks.append(current_chunk)
-
-            for chunk in chunks:
-                if len(chunk) > 1:
-                    result_parts.append(f"{chunk[0]}-{chunk[-1]}")
-                elif len(chunk) == 1:
-                    result_parts.append(str(chunk[0]))
-
-    for num in sorted(suffix_dict.keys()):
-        suffixes = sorted(set(suffix_dict[num]))
-        if len(suffixes) > 1:
-            is_seq = all(ord(suffixes[i + 1]) - ord(suffixes[i]) == 1 for i in range(len(suffixes) - 1))
-            if is_seq:
-                result_parts.append(f"{num}{suffixes[0]}-{num}{suffixes[-1]}")
-            else:
-                result_parts.append(";".join([f"{num}{s}" for s in suffixes]))
-        else:
-            result_parts.append(f"{num}{suffixes[0]}")
-
-    if other_vals:
-        result_parts.extend(other_vals)
-
-    return "; ".join(result_parts) if result_parts else "; ".join(map(str, huisnummers))
-
-
 def _is_leeg(val):
     if val is None:
         return True
@@ -155,27 +87,170 @@ def _normaliseer_adres_kolommen(df):
     return out
 
 
-def _is_monstrueuze_reeks(hns_sorted, formatted):
-    if len(hns_sorted) >= 5:
-        return True
-    if not formatted:
-        return False
-    # Meerdere samengeplakte deelreeksen of gemengde scheidingstekens
-    if formatted.count(";") >= 2 or formatted.count("-") >= 2:
-        return True
-    # Gemengde even/oneven pure getallen in één bundel (bv. 20, 22, 23, 24, 26)
-    pure = [int(h) for h in hns_sorted if re.fullmatch(r"\d+", str(h).strip())]
-    if len(pure) >= 3:
-        parities = {n % 2 for n in pure}
-        if len(parities) > 1:
-            return True
-    return False
+def _sleutel_deel(deel, sorteer_huisnummer):
+    """Sorteert reeksen en losse waarden op hun eerste getal en suffix."""
+    deel = str(deel).strip()
+    eerste = deel.split("-", 1)[0].split(";", 1)[0].strip()
+    is_bereik = 0 if "-" in deel else 1
+    return (sorteer_huisnummer(eerste), is_bereik, deel)
+
+
+def _groepeer_met_stap(nums, step):
+    """Groepeert gesorteerde unieke ints in (start, end)-paren met vaste stap (1 of 2)."""
+    if not nums:
+        return []
+    nums = sorted(set(nums))
+    ranges = []
+    start = prev = nums[0]
+
+    for n in nums[1:]:
+        if n - prev == step:
+            prev = n
+        else:
+            ranges.append((start, prev))
+            start = prev = n
+
+    ranges.append((start, prev))
+    return ranges
+
+
+def _groepeer_nummers_enkel_stijl(nums):
+    """
+    Kiest exact één reeksvorm voor alle pure nummers van een adres:
+    - Zuiver even of zuiver oneven -> step 2 (met pauze/hervatting bij gaten)
+    - Gemengd -> step 1 (met pauze/hervatting bij gaten)
+    """
+    uniek = sorted(set(nums))
+    if not uniek:
+        return []
+
+    pariteiten = {n % 2 for n in uniek}
+    step = 2 if len(pariteiten) == 1 else 1
+    return _groepeer_met_stap(uniek, step)
+
+
+def _split_pariteit_uitschieters(nums, threshold=0.7):
+    """
+    Haalt eenzame uitschieters met afwijkende pariteit uit een overwegend
+    even of oneven reeks (bv. 25 in 20,22,24,25,26,28,30).
+    """
+    uniek = sorted(set(nums))
+    if len(uniek) < 3:
+        return uniek, []
+
+    even_cnt = sum(1 for n in uniek if n % 2 == 0)
+    odd_cnt = len(uniek) - even_cnt
+    total = len(uniek)
+
+    if even_cnt / total >= threshold:
+        dominant = 0
+    elif odd_cnt / total >= threshold:
+        dominant = 1
+    else:
+        return uniek, []
+
+    hoofd = []
+    uitbijters = []
+    for i, n in enumerate(uniek):
+        if n % 2 == dominant:
+            hoofd.append(n)
+        else:
+            prev_same_parity = i > 0 and (uniek[i - 1] % 2 == n % 2)
+            next_same_parity = i + 1 < len(uniek) and (uniek[i + 1] % 2 == n % 2)
+            if prev_same_parity or next_same_parity:
+                hoofd.append(n)
+            else:
+                uitbijters.append(n)
+
+    # Alleen afsplitsen als de hoofdreeks zelf nog een reeks/pariteit overhoudt
+    if len({n % 2 for n in hoofd}) != 1:
+        return uniek, []
+
+    return hoofd, uitbijters
+
+
+def formatteer_huisnummers(huisnummers, sorteer_huisnummer):
+    if not huisnummers:
+        return None
+
+    gesorteerd = sorted(
+        {str(h).strip() for h in huisnummers if str(h).strip()},
+        key=sorteer_huisnummer,
+    )
+    if not gesorteerd:
+        return None
+
+    pure_nums = []
+    suffix_dict = {}
+    other_vals = []
+
+    for h_str in gesorteerd:
+        m = re.fullmatch(r"(\d+)([A-Za-z]+)?", h_str)
+        if m:
+            num = int(m.group(1))
+            suffix = m.group(2)
+            if not suffix:
+                pure_nums.append(num)
+            else:
+                suffix_dict.setdefault(num, []).append(suffix.upper())
+        else:
+            other_vals.append(h_str)
+
+    parts = []
+
+    # 1 & 2. Numerieke reeksen met breuk/hervatting op tussenliggende uitschieters
+    for start, end in _groepeer_met_tussenliggende_breuk(pure_nums):
+        parts.append(f"{start}-{end}" if end > start else str(start))
+
+
+    # 3. Alfabetische reeksen per nummer (5A-5F), maar 24;24A los bij overlap
+    pure_set = set(pure_nums)
+    for num in sorted(suffix_dict.keys()):
+        suffixes = sorted(set(suffix_dict[num]))
+        single_chars = [s for s in suffixes if len(s) == 1]
+        multi_chars = [s for s in suffixes if len(s) > 1]
+
+        if num in pure_set:
+            for s in suffixes:
+                parts.append(f"{num}{s}")
+        else:
+            if len(single_chars) >= 2:
+                run_start = run_prev = single_chars[0]
+                for ch in single_chars[1:]:
+                    if ord(ch) - ord(run_prev) == 1:
+                        run_prev = ch
+                    else:
+                        parts.append(
+                            f"{num}{run_start}-{num}{run_prev}"
+                            if run_prev > run_start
+                            else f"{num}{run_start}"
+                        )
+                        run_start = run_prev = ch
+                parts.append(
+                    f"{num}{run_start}-{num}{run_prev}"
+                    if run_prev > run_start
+                    else f"{num}{run_start}"
+                )
+            elif len(single_chars) == 1:
+                parts.append(f"{num}{single_chars[0]}")
+
+        for s in multi_chars:
+            parts.append(f"{num}{s}")
+
+    parts.extend(other_vals)
+
+    # 4. Sorteren op eerste element -> bv. 20-24;25;26-30 of 20-24;24A;26-30
+    deduped = sorted(
+        dict.fromkeys(parts),
+        key=lambda d: _sleutel_deel(d, sorteer_huisnummer),
+    )
+    return ";".join(deduped) if deduped else None
 
 
 def groepeer_huisnummers_per_gebouw_straat(df_adressen, sorteer_huisnummer):
     """
-    Groepeert huisnummers per (orig_index, addr:street) met de OSM-reeksnotatie,
-    maar vangt rommelige/gemengde reeksen af voor JOSM-review.
+    Sorteert huisnummers per (orig_index, addr:street), groepeert ze tot
+    reeksen en voegt ze gesorteerd op eerste element samen met ';'.
     """
     if df_adressen.empty:
         return []
@@ -189,19 +264,13 @@ def groepeer_huisnummers_per_gebouw_straat(df_adressen, sorteer_huisnummer):
     for (orig_idx, street), grp in werk.groupby(
         ["orig_index", "addr:street"], sort=False
     ):
-        hns = list(dict.fromkeys(grp["addr:housenumber"].tolist()))
-        hns_sorted = sorted(hns, key=sorteer_huisnummer)
-        formatted = formatteer_huisnummers(hns_sorted)
-        if not formatted:
+        hns_sorted = sorted(
+            dict.fromkeys(grp["addr:housenumber"].tolist()),
+            key=sorteer_huisnummer,
+        )
+        hn_waarde = formatteer_huisnummers(hns_sorted, sorteer_huisnummer)
+        if not hn_waarde:
             continue
-
-        if _is_monstrueuze_reeks(hns_sorted, formatted):
-            # Liever expliciete losse waarden dan een misleidende samenvatting
-            hn_waarde = ";".join(hns_sorted)
-            review_flag = True
-        else:
-            hn_waarde = formatted
-            review_flag = False
 
         groepen.append(
             {
@@ -211,12 +280,61 @@ def groepeer_huisnummers_per_gebouw_straat(df_adressen, sorteer_huisnummer):
                 "addr:unit": None,
                 "addr:flats": None,
                 "has_unit": False,
-                "needs_review": review_flag,
             }
         )
 
     groepen.sort(key=lambda r: (str(r["orig_index"]), r["addr:street"]))
     return groepen
+
+def _groepeer_met_tussenliggende_breuk(nums, threshold=0.7):
+    """
+    Groepeert pure nummers in één stijl (step 2 bij dominante pariteit, anders step 1),
+    maar breekt en hervat op eenzame uitschieters van afwijkende pariteit.
+    """
+    uniek = sorted(set(nums))
+    if not uniek:
+        return []
+    if len(uniek) < 3:
+        return [(start, end) for start, end in _groepeer_nummers_enkel_stijl(uniek)]
+
+    even_cnt = sum(1 for n in uniek if n % 2 == 0)
+    odd_cnt = len(uniek) - even_cnt
+    total = len(uniek)
+
+    if even_cnt / total >= threshold:
+        dominant = 0
+    elif odd_cnt / total >= threshold:
+        dominant = 1
+    else:
+        return _groepeer_nummers_enkel_stijl(uniek)
+
+    uitschieter_idx = {
+        i for i, n in enumerate(uniek)
+        if n % 2 != dominant
+        and not (i > 0 and uniek[i - 1] % 2 == n % 2)
+        and not (i + 1 < len(uniek) and uniek[i + 1] % 2 == n % 2)
+    }
+    if not uitschieter_idx:
+        return _groepeer_nummers_enkel_stijl(uniek)
+
+    # Splits de lijst op de uitschieter-indices zodat deelreeksen niet overheen trekken
+    segments = []
+    start = 0
+    for idx in sorted(uitschieter_idx):
+        if start < idx:
+            segments.append((False, uniek[start:idx]))
+        segments.append((True, [uniek[idx]]))
+        start = idx + 1
+    if start < len(uniek):
+        segments.append((False, uniek[start:]))
+
+    ranges = []
+    for is_outlier, seg in segments:
+        if is_outlier:
+            ranges.append((seg[0], seg[0]))
+        else:
+            ranges.extend(_groepeer_nummers_enkel_stijl(seg))
+    return ranges
 
 
 def koppel_adressen_grb(gdf_poly, sub_addr):
